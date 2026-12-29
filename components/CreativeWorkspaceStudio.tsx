@@ -120,6 +120,9 @@ interface CreativeWorkspaceStudioProps {
   onRunFullAutogenesisCycle?: () => void;
   onChangeAutogenesisCadence?: (cadence: SelfDevCadence) => void;
   activeCausalTrace?: CausalPathTrace | null;
+  graphLinks?: import('../types').GraphLink[];
+  graphRevisionId?: number;
+  onRecordDebateConsensus?: (summary: string, citedNodeIds: string[], consensusScore: number) => void;
 }
 
 export const CreativeWorkspaceStudio: React.FC<CreativeWorkspaceStudioProps> = ({
@@ -174,7 +177,10 @@ export const CreativeWorkspaceStudio: React.FC<CreativeWorkspaceStudioProps> = (
   onStepAutogenesisStage,
   onRunFullAutogenesisCycle,
   onChangeAutogenesisCadence,
-  activeCausalTrace = null
+  activeCausalTrace = null,
+  graphLinks = [],
+  graphRevisionId = 1,
+  onRecordDebateConsensus
 }) => {
   // Decentralized CRDT bus state subscription
   const [crdtClock, setCrdtClock] = useState<number>(() => crdtBus.getLamport());
@@ -1477,6 +1483,11 @@ export const CreativeWorkspaceStudio: React.FC<CreativeWorkspaceStudioProps> = (
                     proposals={uniqueArchitectureProposals}
                     onRatifyProposal={onRatifyProposal}
                     onProposeNewRFC={onProposeArchitecture}
+                    topic={topic}
+                    graphNodes={nodes}
+                    graphLinks={graphLinks}
+                    graphRevisionId={graphRevisionId}
+                    onRecordDebateConsensus={onRecordDebateConsensus}
                   />
                 </div>
               ) : (

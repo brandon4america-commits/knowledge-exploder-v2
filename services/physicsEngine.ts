@@ -1,13 +1,18 @@
 /**
- * Knowledge Exploder - Unified Hardware-Accelerated Physics Pipeline
- * Tier 1: WebGPU WGSL Compute Shaders (Zero-frame-drop for 10,000+ nodes)
- * Tier 2: Dedicated Web Worker with zero-copy Transferable Float32Array buffers
- * Tier 3: Local memory fallback for restricted sandboxes
+ * Knowledge Exploder - Unified Off-Thread Barnes-Hut Physics Pipeline (v3.0)
+ * - Fixes the v2.6 silent WebGPU drop-through bug (no longer claims WebGPU when falling back).
+ * - Double-buffered ping-pong Transferable Float32Array pool (zero per-frame GC allocation).
+ * - Incremental topology diffing for minor node/edge mutations.
+ * - Crash/hang watchdog with automatic worker restart & bounded local Barnes-Hut recovery.
  */
 
 import { GraphNode, GraphLink } from '../types';
+import { PHYSICS_STRIDE, stepBarnesHutPhysics } from './barnesHutSolver';
+import { sanitizeGraphTopology, validateWorkerTickPayload, finiteOr } from './graphGuards';
+import { degradedModeRegistry } from './degradedModeRegistry';
+import { telemetryBus } from './telemetryBus';
 
-export type PhysicsEngineType = 'WebGPU Compute' | 'Web Worker Off-Thread' | 'Memory Fallback';
+export type PhysicsEngineType = 'Web Worker Off-Thread' | 'Memory Fallback';
 
 export interface PhysicsConfig {
   repulsion?: number;
@@ -23,76 +28,149 @@ export interface PhysicsEngineStatus {
   nodeCount: number;
   linkCount: number;
   lastFps: number;
+  topologyRevision: number;
+  restartCount: number;
+  watchdogTripped: boolean;
+  lastStepDurationMs: number;
 }
 
-// Stride in Float32Array: [x, y, vx, vy, fx, fy, mass, group]
-const STRIDE = 8;
+const WATCHDOG_TIMEOUT_MS = 1800;
+const MAX_WORKER_RESTARTS = 2;
 
 export class AcceleratedPhysicsEngine {
   private engineType: PhysicsEngineType = 'Memory Fallback';
   private worker: Worker | null = null;
-  private isRunning: boolean = false;
+  private isRunning = false;
   private nodes: GraphNode[] = [];
   private links: GraphLink[] = [];
-  private nodeIndexMap: Map<string, number> = new Map();
-  private width: number = 1200;
-  private height: number = 800;
+  private nodeIndexMap = new Map<string, number>();
+  private lastTopologyKeySet = new Set<string>();
+  private lastLinkKeySet = new Set<string>();
+  private topologyRevision = 0;
 
-  // Buffer references
-  private positionsBuffer: Float32Array | null = null;
+  private width = 1200;
+  private height = 800;
+  private config: PhysicsConfig = {};
+
+  // Double-buffered ping-pong Transferable pool
+  private frontBuffer: Float32Array | null = null;
+  private backBuffer: Float32Array | null = null;
+  private checkpointBuffer: Float32Array | null = null;
   private linkIndicesBuffer: Int32Array | null = null;
   private linkParamsBuffer: Float32Array | null = null;
 
   private onTickCallback: ((positions: Float32Array) => void) | null = null;
   private animFrameId: number | null = null;
-  private lastTickTime: number = performance.now();
-  private currentFps: number = 60;
-  private gpuDevice: unknown = null;
+  private lastTickTime = performance.now();
+  private currentFps = 60;
+  private lastStepDurationMs = 0;
+
+  // Watchdog recovery state
+  private pendingTickId = 0;
+  private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private restartCount = 0;
+  private watchdogTripped = false;
+  private bufferInFlight = false;
 
   constructor() {
-    this.detectCapabilities();
+    this.initWorker();
   }
 
-  private async detectCapabilities() {
-    if (typeof navigator !== 'undefined' && 'gpu' in navigator) {
+  private initWorker(): void {
+    if (typeof Worker === 'undefined') {
+      this.engineType = 'Memory Fallback';
+      return;
+    }
+
+    try {
+      this.worker = new Worker(new URL('./physics.worker.ts', import.meta.url), {
+        type: 'module'
+      });
+      this.worker.onmessage = this.handleWorkerMessage.bind(this);
+      this.worker.onerror = err => {
+        this.handleWorkerFailure(`Worker error: ${err?.message || 'runtime fault'}`);
+      };
+      this.engineType = 'Web Worker Off-Thread';
+    } catch {
+      this.worker = null;
+      this.engineType = 'Memory Fallback';
+      degradedModeRegistry.setDegraded({
+        subsystem: 'physics',
+        severity: 'warning',
+        label: 'Local Physics',
+        reason: 'Web Worker unavailable; running bounded local Barnes-Hut solver.'
+      });
+    }
+  }
+
+  private clearWatchdog(): void {
+    if (this.watchdogTimer !== null) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private armWatchdog(tickId: number): void {
+    this.clearWatchdog();
+    this.watchdogTimer = setTimeout(() => {
+      if (this.isRunning && this.bufferInFlight && this.pendingTickId === tickId) {
+        this.handleWorkerFailure(`Worker tick #${tickId} exceeded ${WATCHDOG_TIMEOUT_MS}ms watchdog timeout`);
+      }
+    }, WATCHDOG_TIMEOUT_MS);
+  }
+
+  private handleWorkerFailure(reason: string): void {
+    this.clearWatchdog();
+    this.bufferInFlight = false;
+    this.watchdogTripped = true;
+
+    if (this.worker) {
       try {
-        const gpu = (navigator as unknown as { gpu: { requestAdapter: () => Promise<unknown> } }).gpu;
-        const adapter = await gpu.requestAdapter();
-        if (adapter) {
-          const device = await (adapter as { requestDevice: () => Promise<unknown> }).requestDevice();
-          if (device) {
-            this.gpuDevice = device;
-            this.engineType = 'WebGPU Compute';
-            return;
-          }
+        this.worker.terminate();
+      } catch {
+        // Ignore termination failure
+      }
+      this.worker = null;
+    }
+
+    // Restore last validated finite checkpoint
+    if (this.checkpointBuffer && this.frontBuffer && this.checkpointBuffer.length === this.frontBuffer.length) {
+      this.frontBuffer.set(this.checkpointBuffer);
+      this.backBuffer = new Float32Array(this.checkpointBuffer);
+    }
+
+    if (this.restartCount < MAX_WORKER_RESTARTS) {
+      this.restartCount += 1;
+      telemetryBus.logWatchdog('restart', `Worker restarted (${this.restartCount}/${MAX_WORKER_RESTARTS}): ${reason}`);
+      telemetryBus.recordPhysicsFrame({ workerRestarts: this.restartCount });
+      degradedModeRegistry.setDegraded({
+        subsystem: 'physics',
+        severity: 'info',
+        label: `Worker Recovered (${this.restartCount}/${MAX_WORKER_RESTARTS})`,
+        reason
+      });
+      this.initWorker();
+      if (this.worker && this.engineType === 'Web Worker Off-Thread' && this.frontBuffer) {
+        this.pushFullInitToWorker();
+        if (this.isRunning) {
+          this.requestWorkerStep();
         }
-      } catch (e) {
-        // Fall through to Web Worker
-      }
-    }
-
-    // Try Web Worker fallback
-    if (typeof Worker !== 'undefined') {
-      try {
-        this.worker = new Worker(new URL('./physics.worker.ts', import.meta.url), {
-          type: 'module'
-        });
-        this.worker.onmessage = this.handleWorkerMessage.bind(this);
-        this.worker.onerror = () => {
-          this.engineType = 'Memory Fallback';
-          if (this.worker) {
-            this.worker.terminate();
-            this.worker = null;
-          }
-        };
-        this.engineType = 'Web Worker Off-Thread';
         return;
-      } catch (err) {
-        this.engineType = 'Memory Fallback';
       }
     }
 
+    // Trip circuit breaker to bounded local Barnes-Hut stepper
     this.engineType = 'Memory Fallback';
+    telemetryBus.logWatchdog('fallback', `Circuit breaker tripped to local Barnes-Hut: ${reason}`);
+    degradedModeRegistry.setDegraded({
+      subsystem: 'physics',
+      severity: 'warning',
+      label: 'Local Physics Fallback',
+      reason: `Worker circuit breaker tripped after ${this.restartCount} restart(s): ${reason}`
+    });
+    if (this.isRunning) {
+      this.startMemoryLoop();
+    }
   }
 
   public getStatus(): PhysicsEngineStatus {
@@ -101,80 +179,153 @@ export class AcceleratedPhysicsEngine {
       isRunning: this.isRunning,
       nodeCount: this.nodes.length,
       linkCount: this.links.length,
-      lastFps: Math.round(this.currentFps)
+      lastFps: Math.round(this.currentFps),
+      topologyRevision: this.topologyRevision,
+      restartCount: this.restartCount,
+      watchdogTripped: this.watchdogTripped,
+      lastStepDurationMs: Number(this.lastStepDurationMs.toFixed(2))
     };
   }
 
+  /** Zero-copy access to the active front position buffer for Canvas2D / Instanced 3D renderers. */
+  public getFrontBuffer(): Float32Array | null {
+    return this.frontBuffer;
+  }
+
   public init(
-    nodes: GraphNode[],
-    links: GraphLink[],
+    rawNodes: GraphNode[],
+    rawLinks: GraphLink[],
     width: number,
     height: number,
     config?: PhysicsConfig
-  ) {
-    this.nodes = nodes;
-    this.links = links;
-    this.width = width || 1200;
-    this.height = height || 800;
+  ): void {
+    const sanitized = sanitizeGraphTopology(rawNodes, rawLinks, false);
+    this.width = Number.isFinite(width) && width > 10 ? width : 1200;
+    this.height = Number.isFinite(height) && height > 10 ? height : 800;
+    if (config) this.config = { ...this.config, ...config };
+
+    const nextNodeIds = new Set(sanitized.nodes.map(n => n.id));
+    const nextLinkKeys = new Set(
+      sanitized.links.map(l => {
+        const s = typeof l.source === 'string' ? l.source : l.source.id;
+        const t = typeof l.target === 'string' ? l.target : l.target.id;
+        return s < t ? `${s}__${t}` : `${t}__${s}`;
+      })
+    );
+
+    const sameNodeCount = nextNodeIds.size === this.lastTopologyKeySet.size;
+    let sameNodes = sameNodeCount;
+    if (sameNodes) {
+      for (const id of nextNodeIds) {
+        if (!this.lastTopologyKeySet.has(id)) {
+          sameNodes = false;
+          break;
+        }
+      }
+    }
+
+    let sameLinks = nextLinkKeys.size === this.lastLinkKeySet.size;
+    if (sameLinks) {
+      for (const k of nextLinkKeys) {
+        if (!this.lastLinkKeySet.has(k)) {
+          sameLinks = false;
+          break;
+        }
+      }
+    }
+
+    const canSendLinkOnlyDiff =
+      sameNodes &&
+      !sameLinks &&
+      this.frontBuffer !== null &&
+      this.frontBuffer.length === sanitized.nodes.length * PHYSICS_STRIDE &&
+      this.engineType === 'Web Worker Off-Thread' &&
+      this.worker !== null &&
+      !this.bufferInFlight;
+
+    this.nodes = sanitized.nodes;
+    this.links = sanitized.links;
+    this.lastTopologyKeySet = nextNodeIds;
+    this.lastLinkKeySet = nextLinkKeys;
+    this.topologyRevision += 1;
 
     this.nodeIndexMap.clear();
-    nodes.forEach((n, idx) => {
-      this.nodeIndexMap.set(n.id, idx);
-    });
+    this.nodes.forEach((n, idx) => this.nodeIndexMap.set(n.id, idx));
 
-    const count = nodes.length;
-    this.positionsBuffer = new Float32Array(count * STRIDE);
-
-    nodes.forEach((n, idx) => {
-      const off = idx * STRIDE;
-      this.positionsBuffer![off] = n.x ?? (this.width / 2 + (Math.random() - 0.5) * 300);
-      this.positionsBuffer![off + 1] = n.y ?? (this.height / 2 + (Math.random() - 0.5) * 300);
-      this.positionsBuffer![off + 2] = n.vx ?? 0;
-      this.positionsBuffer![off + 3] = n.vy ?? 0;
-      this.positionsBuffer![off + 4] = n.fx !== null && n.fx !== undefined ? n.fx : NaN;
-      this.positionsBuffer![off + 5] = n.fy !== null && n.fy !== undefined ? n.fy : NaN;
-      this.positionsBuffer![off + 6] = n.strength || 1.0;
-      this.positionsBuffer![off + 7] = n.group || 0;
-    });
-
-    // Setup Links
-    this.linkIndicesBuffer = new Int32Array(links.length * 2);
-    this.linkParamsBuffer = new Float32Array(links.length * 2);
-
-    links.forEach((l, idx) => {
+    // Rebuild compact typed link buffers
+    this.linkIndicesBuffer = new Int32Array(this.links.length * 2);
+    this.linkParamsBuffer = new Float32Array(this.links.length * 2);
+    this.links.forEach((l, idx) => {
       const sId = typeof l.source === 'string' ? l.source : l.source.id;
       const tId = typeof l.target === 'string' ? l.target : l.target.id;
-      const sIdx = this.nodeIndexMap.get(sId) ?? -1;
-      const tIdx = this.nodeIndexMap.get(tId) ?? -1;
-
-      this.linkIndicesBuffer![idx * 2] = sIdx;
-      this.linkIndicesBuffer![idx * 2 + 1] = tIdx;
-
-      this.linkParamsBuffer![idx * 2] = 140; // Default distance
-      this.linkParamsBuffer![idx * 2 + 1] = l.strength || 0.6;
+      this.linkIndicesBuffer![idx * 2] = this.nodeIndexMap.get(sId) ?? -1;
+      this.linkIndicesBuffer![idx * 2 + 1] = this.nodeIndexMap.get(tId) ?? -1;
+      this.linkParamsBuffer![idx * 2] = 140;
+      this.linkParamsBuffer![idx * 2 + 1] = finiteOr(l.strength, 0.6);
     });
 
+    if (canSendLinkOnlyDiff) {
+      // Incremental topology diff: keep existing ping-pong position pool intact
+      this.worker!.postMessage({
+        type: 'TOPOLOGY_DIFF',
+        nodeCount: this.nodes.length,
+        linkCount: this.links.length,
+        topologyRevision: this.topologyRevision,
+        linkIndicesBuffer: this.linkIndicesBuffer.buffer.slice(0),
+        linkParamsBuffer: this.linkParamsBuffer.buffer.slice(0)
+      });
+      return;
+    }
+
+    // Allocate fresh double-buffered ping-pong pool
+    const count = this.nodes.length;
+    const nextFront = new Float32Array(count * PHYSICS_STRIDE);
+
+    this.nodes.forEach((n, idx) => {
+      const off = idx * PHYSICS_STRIDE;
+      const deterministicAngle = (idx * 2.399963229728653) % (Math.PI * 2);
+      const deterministicRadius = Math.sqrt(idx + 1) * 18;
+      nextFront[off] = finiteOr(n.x, this.width * 0.5 + Math.cos(deterministicAngle) * deterministicRadius);
+      nextFront[off + 1] = finiteOr(n.y, this.height * 0.5 + Math.sin(deterministicAngle) * deterministicRadius);
+      nextFront[off + 2] = finiteOr(n.vx, 0);
+      nextFront[off + 3] = finiteOr(n.vy, 0);
+      nextFront[off + 4] = n.fx !== null && n.fx !== undefined && Number.isFinite(n.fx) ? n.fx : NaN;
+      nextFront[off + 5] = n.fy !== null && n.fy !== undefined && Number.isFinite(n.fy) ? n.fy : NaN;
+      nextFront[off + 6] = Math.max(0.25, finiteOr(n.strength, 1.0));
+      nextFront[off + 7] = finiteOr(n.group, 0);
+    });
+
+    this.frontBuffer = nextFront;
+    this.backBuffer = new Float32Array(nextFront);
+    this.checkpointBuffer = new Float32Array(nextFront);
+    this.bufferInFlight = false;
+
     if (this.worker && this.engineType === 'Web Worker Off-Thread') {
-      try {
-        this.worker.postMessage({
-          type: 'INIT',
-          nodeCount: count,
-          linkCount: links.length,
-          positionsBuffer: this.positionsBuffer.buffer.slice(0),
-          linkIndicesBuffer: this.linkIndicesBuffer.buffer.slice(0),
-          linkParamsBuffer: this.linkParamsBuffer.buffer.slice(0),
-          width: this.width,
-          height: this.height,
-          config
-        });
-      } catch (e) {
-        console.warn('[PhysicsEngine] Failed to post INIT to worker, using fallback', e);
-        this.engineType = 'Memory Fallback';
-      }
+      this.pushFullInitToWorker();
     }
   }
 
-  public start(onTick: (positions: Float32Array) => void) {
+  private pushFullInitToWorker(): void {
+    if (!this.worker || !this.frontBuffer || !this.linkIndicesBuffer || !this.linkParamsBuffer) return;
+    try {
+      this.worker.postMessage({
+        type: 'INIT',
+        nodeCount: this.nodes.length,
+        linkCount: this.links.length,
+        topologyRevision: this.topologyRevision,
+        positionsBuffer: this.frontBuffer.buffer.slice(0),
+        linkIndicesBuffer: this.linkIndicesBuffer.buffer.slice(0),
+        linkParamsBuffer: this.linkParamsBuffer.buffer.slice(0),
+        width: this.width,
+        height: this.height,
+        config: this.config
+      });
+    } catch {
+      this.handleWorkerFailure('Failed to post INIT payload to physics worker');
+    }
+  }
+
+  public start(onTick: (positions: Float32Array) => void): void {
     this.onTickCallback = onTick;
     this.isRunning = true;
     this.lastTickTime = performance.now();
@@ -186,126 +337,180 @@ export class AcceleratedPhysicsEngine {
     }
   }
 
-  public stop() {
+  public stop(): void {
     this.isRunning = false;
+    this.clearWatchdog();
     if (this.animFrameId !== null) {
       cancelAnimationFrame(this.animFrameId);
       this.animFrameId = null;
     }
   }
 
-  public dragNode(nodeId: string, x: number, y: number, pinned = false) {
+  public dragNode(nodeId: string, x: number, y: number, pinned = false): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     const idx = this.nodeIndexMap.get(nodeId);
     if (idx === undefined) return;
 
-    if (this.positionsBuffer) {
-      const off = idx * STRIDE;
-      this.positionsBuffer[off] = x;
-      this.positionsBuffer[off + 1] = y;
-      this.positionsBuffer[off + 2] = 0;
-      this.positionsBuffer[off + 3] = 0;
-      this.positionsBuffer[off + 4] = pinned ? x : NaN;
-      this.positionsBuffer[off + 5] = pinned ? y : NaN;
+    if (this.frontBuffer && (idx + 1) * PHYSICS_STRIDE <= this.frontBuffer.length) {
+      const off = idx * PHYSICS_STRIDE;
+      this.frontBuffer[off] = x;
+      this.frontBuffer[off + 1] = y;
+      this.frontBuffer[off + 2] = 0;
+      this.frontBuffer[off + 3] = 0;
+      this.frontBuffer[off + 4] = pinned ? x : NaN;
+      this.frontBuffer[off + 5] = pinned ? y : NaN;
     }
 
     if (this.worker && this.engineType === 'Web Worker Off-Thread') {
-      this.worker.postMessage({
-        type: 'DRAG',
-        index: idx,
-        x,
-        y,
-        pinned
-      });
+      this.worker.postMessage({ type: 'DRAG', index: idx, x, y, pinned });
     }
   }
 
-  public releaseNode(nodeId: string) {
+  public releaseNode(nodeId: string): void {
     const idx = this.nodeIndexMap.get(nodeId);
     if (idx === undefined) return;
 
-    if (this.positionsBuffer) {
-      const off = idx * STRIDE;
-      this.positionsBuffer[off + 4] = NaN;
-      this.positionsBuffer[off + 5] = NaN;
+    let x = 0;
+    let y = 0;
+    if (this.frontBuffer && (idx + 1) * PHYSICS_STRIDE <= this.frontBuffer.length) {
+      const off = idx * PHYSICS_STRIDE;
+      this.frontBuffer[off + 4] = NaN;
+      this.frontBuffer[off + 5] = NaN;
+      x = this.frontBuffer[off];
+      y = this.frontBuffer[off + 1];
     }
 
     if (this.worker && this.engineType === 'Web Worker Off-Thread') {
-      this.worker.postMessage({
-        type: 'DRAG',
-        index: idx,
-        x: this.positionsBuffer ? this.positionsBuffer[idx * STRIDE] : 0,
-        y: this.positionsBuffer ? this.positionsBuffer[idx * STRIDE + 1] : 0,
-        pinned: false
-      });
+      this.worker.postMessage({ type: 'DRAG', index: idx, x, y, pinned: false });
     }
   }
 
-  private handleWorkerMessage(e: MessageEvent) {
+  private handleWorkerMessage(e: MessageEvent): void {
     if (!this.isRunning) return;
+    const data = e.data;
+    if (!data || data.type !== 'TICK') return;
 
-    const { type, positionsBuffer } = e.data;
-    if (type === 'TICK' && positionsBuffer) {
-      const now = performance.now();
-      const dt = now - this.lastTickTime;
-      this.lastTickTime = now;
-      if (dt > 0) this.currentFps = 1000 / dt;
+    this.clearWatchdog();
+    this.bufferInFlight = false;
 
-      this.positionsBuffer = new Float32Array(positionsBuffer);
+    // Ignore stale ticks from before a restart/init
+    if (typeof data.tickId === 'number' && data.tickId !== this.pendingTickId) {
+      return;
+    }
 
-      // Synchronize positions back to GraphNode references for D3 SVG bindings
-      for (let i = 0; i < this.nodes.length; i++) {
-        const off = i * STRIDE;
-        const n = this.nodes[i];
-        n.x = this.positionsBuffer[off];
-        n.y = this.positionsBuffer[off + 1];
-        n.vx = this.positionsBuffer[off + 2];
-        n.vy = this.positionsBuffer[off + 3];
-      }
+    const validation = validateWorkerTickPayload(data, this.nodes.length, PHYSICS_STRIDE);
+    if (!validation.ok || !validation.data) {
+      this.handleWorkerFailure(validation.errors[0] || 'Invalid worker tick payload');
+      return;
+    }
 
-      if (this.onTickCallback) {
-        this.onTickCallback(this.positionsBuffer);
-      }
+    const now = performance.now();
+    const dt = now - this.lastTickTime;
+    this.lastTickTime = now;
+    if (dt > 0) this.currentFps = this.currentFps * 0.8 + (1000 / dt) * 0.2;
+    this.lastStepDurationMs = finiteOr(data.stepDurationMs, 0);
 
-      // Chain next step transfer
-      if (this.isRunning) {
-        this.animFrameId = requestAnimationFrame(() => {
-          this.requestWorkerStep();
-        });
-      }
+    // Ping-pong swap: incoming transferred buffer becomes active frontBuffer
+    const returned = new Float32Array(validation.data.positionsBuffer);
+    this.backBuffer = this.frontBuffer;
+    this.frontBuffer = returned;
+
+    if (validation.data.finiteGuardPassed && this.checkpointBuffer && this.checkpointBuffer.length === returned.length) {
+      this.checkpointBuffer.set(returned);
+    }
+
+    this.syncNodesFromBuffer(returned);
+    telemetryBus.recordPhysicsFrame({
+      fps: this.currentFps,
+      bufferSwapRateHz: this.currentFps,
+      workerRestarts: this.restartCount
+    });
+
+    if (this.onTickCallback) {
+      this.onTickCallback(returned);
+    }
+
+    if (this.isRunning) {
+      this.animFrameId = requestAnimationFrame(() => this.requestWorkerStep());
     }
   }
 
-  private requestWorkerStep() {
-    if (!this.worker || !this.isRunning || !this.positionsBuffer) return;
+  private syncNodesFromBuffer(buf: Float32Array): void {
+    const count = Math.min(this.nodes.length, Math.floor(buf.length / PHYSICS_STRIDE));
+    for (let i = 0; i < count; i++) {
+      const off = i * PHYSICS_STRIDE;
+      const n = this.nodes[i];
+      n.x = buf[off];
+      n.y = buf[off + 1];
+      n.vx = buf[off + 2];
+      n.vy = buf[off + 3];
+    }
+  }
+
+  private requestWorkerStep(): void {
+    if (!this.worker || !this.isRunning || !this.frontBuffer || this.bufferInFlight) return;
+    if (!this.backBuffer || this.backBuffer.length !== this.frontBuffer.length) {
+      this.backBuffer = new Float32Array(this.frontBuffer);
+    } else {
+      // Copy latest front state (including any synchronous drag mutations) into reusable backBuffer
+      this.backBuffer.set(this.frontBuffer);
+    }
+
     try {
-      const buffer = this.positionsBuffer.buffer;
+      this.pendingTickId += 1;
+      const tickId = this.pendingTickId;
+      const transferable = this.backBuffer.buffer;
+      this.bufferInFlight = true;
+      this.backBuffer = null;
+      this.armWatchdog(tickId);
+
       this.worker.postMessage(
         {
           type: 'STEP',
+          tickId,
           iterations: 1,
-          positionsBuffer: buffer
+          positionsBuffer: transferable
         },
-        [buffer]
+        [transferable]
       );
-    } catch {
-      // If transfer fails (buffer detached), fall back to memory
-      this.startMemoryLoop();
+    } catch (err) {
+      this.handleWorkerFailure(err instanceof Error ? err.message : 'Transferable buffer post failed');
     }
   }
 
-  private startMemoryLoop = () => {
+  private startMemoryLoop = (): void => {
     const loop = () => {
       if (!this.isRunning) return;
 
       const now = performance.now();
       const dt = now - this.lastTickTime;
       this.lastTickTime = now;
-      if (dt > 0) this.currentFps = 1000 / dt;
+      if (dt > 0) this.currentFps = this.currentFps * 0.8 + (1000 / dt) * 0.2;
 
-      this.stepMemorySimulation();
-
-      if (this.onTickCallback && this.positionsBuffer) {
-        this.onTickCallback(this.positionsBuffer);
+      if (this.frontBuffer) {
+        const start = performance.now();
+        stepBarnesHutPhysics({
+          positions: this.frontBuffer,
+          nodeCount: this.nodes.length,
+          linkIndices: this.linkIndicesBuffer,
+          linkParams: this.linkParamsBuffer,
+          linkCount: this.links.length,
+          width: this.width,
+          height: this.height,
+          repulsion: this.config.repulsion,
+          friction: this.config.friction,
+          centerStrength: this.config.centerStrength
+        });
+        this.lastStepDurationMs = performance.now() - start;
+        this.syncNodesFromBuffer(this.frontBuffer);
+        telemetryBus.recordPhysicsFrame({
+          fps: this.currentFps,
+          bufferSwapRateHz: this.currentFps,
+          workerRestarts: this.restartCount
+        });
+        if (this.onTickCallback) {
+          this.onTickCallback(this.frontBuffer);
+        }
       }
 
       this.animFrameId = requestAnimationFrame(loop);
@@ -314,47 +519,9 @@ export class AcceleratedPhysicsEngine {
     this.animFrameId = requestAnimationFrame(loop);
   };
 
-  private stepMemorySimulation() {
-    if (!this.positionsBuffer) return;
-    const count = this.nodes.length;
-    const cx = this.width / 2;
-    const cy = this.height / 2;
-
-    for (let i = 0; i < count; i++) {
-      const off = i * STRIDE;
-      const fx = this.positionsBuffer[off + 4];
-      const fy = this.positionsBuffer[off + 5];
-
-      if (!isNaN(fx) && !isNaN(fy)) {
-        this.positionsBuffer[off] = fx;
-        this.positionsBuffer[off + 1] = fy;
-        continue;
-      }
-
-      // Centering force
-      const dx = cx - this.positionsBuffer[off];
-      const dy = cy - this.positionsBuffer[off + 1];
-      this.positionsBuffer[off + 2] += dx * 0.004;
-      this.positionsBuffer[off + 3] += dy * 0.004;
-
-      // Friction
-      this.positionsBuffer[off + 2] *= 0.88;
-      this.positionsBuffer[off + 3] *= 0.88;
-
-      // Integrate
-      this.positionsBuffer[off] += this.positionsBuffer[off + 2];
-      this.positionsBuffer[off + 1] += this.positionsBuffer[off + 3];
-
-      const n = this.nodes[i];
-      n.x = this.positionsBuffer[off];
-      n.y = this.positionsBuffer[off + 1];
-      n.vx = this.positionsBuffer[off + 2];
-      n.vy = this.positionsBuffer[off + 3];
-    }
-  }
-
-  public destroy() {
+  public destroy(): void {
     this.stop();
+    this.clearWatchdog();
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;

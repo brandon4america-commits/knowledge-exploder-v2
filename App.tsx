@@ -74,6 +74,18 @@ import { BiomimeticHUD } from './components/BiomimeticHUD';
 import { DiagramParadigmToolbar } from './components/DiagramParadigmToolbar';
 import { CreativeWorkspaceStudio } from './components/CreativeWorkspaceStudio';
 import { UniversalCommandPalette } from './components/UniversalCommandPalette';
+import { DegradedModeBanner } from './components/DegradedModeBanner';
+import { TelemetryHud } from './components/TelemetryHud';
+import { HighScaleCanvas2D } from './components/HighScaleCanvas2D';
+import {
+  resolveRendererMode,
+  RendererModeOverride,
+  ResolvedRendererBackend,
+  SharedCameraTransform
+} from './services/rendererController';
+import { telemetryBus } from './services/telemetryBus';
+import { provenanceLedger, computePredicateDelta, ProvenanceLedgerEntry } from './services/provenanceLedger';
+import { runCounterfactualSandbox, ratifyHypotheticalNode } from './services/counterfactualEngine';
 import { DIAGRAM_PARADIGM_SPECS } from './services/diagramLayoutEngine';
 import { crdtBus } from './services/crdtBus';
 import {
@@ -413,6 +425,85 @@ const App: React.FC = () => {
   const [isTimelinePlaying, setIsTimelinePlaying] = useState<boolean>(false);
   const [activeFork, setActiveFork] = useState<CounterfactualFork | null>(null);
   const [showDivergenceHeatmap, setShowDivergenceHeatmap] = useState<boolean>(true);
+  const [graphRevisionId, setGraphRevisionId] = useState<number>(1);
+  const [ledgerEntries, setLedgerEntries] = useState<ProvenanceLedgerEntry[]>(() => provenanceLedger.getEntries());
+  const [chainValid, setChainValid] = useState<boolean | null>(true);
+  const [rendererOverride, setRendererOverride] = useState<RendererModeOverride>('AUTO');
+  const [resolvedBackend, setResolvedBackend] = useState<ResolvedRendererBackend>('SVG');
+  const sharedCameraRef = useRef<SharedCameraTransform | null>(null);
+  const rendererSwitchCountRef = useRef<number>(0);
+
+  const ledgerSeededRef = useRef(false);
+
+  useEffect(() => {
+    return provenanceLedger.subscribe(entries => {
+      setLedgerEntries(entries);
+    });
+  }, []);
+
+  // Cross-session IndexedDB hydration & silent CRDT LWW auto-reconciliation
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const [ledgerHydration, crdtHydration] = await Promise.all([
+        provenanceLedger.hydrateFromStorage(),
+        crdtBus.hydrateAndReconcileFromIndexedDb()
+      ]);
+      if (cancelled) return;
+      if (ledgerHydration.loaded > 0) {
+        const latestRev = provenanceLedger.getLatestRevisionId();
+        if (latestRev > 0) setGraphRevisionId(latestRev);
+        setChainValid(ledgerHydration.valid);
+      }
+      if (crdtHydration.merged && crdtHydration.mergedItems > 0) {
+        setSystemNotice(`Reconciled ${crdtHydration.mergedItems} persisted CRDT item(s) across sessions`);
+        setTimeout(() => setSystemNotice(null), 3500);
+      }
+      void provenanceLedger.refreshStorageQuotaEstimate();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Automatic hysteresis-guarded SVG <-> Canvas 2D backend switching
+  useEffect(() => {
+    const decision = resolveRendererMode(
+      graphData.nodes.length,
+      graphData.links.length,
+      resolvedBackend,
+      rendererOverride
+    );
+    if (decision.switched) {
+      rendererSwitchCountRef.current += 1;
+      setResolvedBackend(decision.backend);
+    }
+    telemetryBus.recordPhysicsFrame({
+      activeBackend: decision.backend === 'CANVAS_2D' ? 'Canvas2D' : 'SVG',
+      modeOverride: rendererOverride,
+      switchCount: rendererSwitchCountRef.current,
+      lastSwitchReason: decision.reason
+    });
+  }, [graphData.nodes.length, graphData.links.length, rendererOverride, resolvedBackend]);
+
+  useEffect(() => {
+    if (ledgerSeededRef.current) return;
+    if (graphData.nodes.length > 0 && provenanceLedger.getEntries().length === 0) {
+      ledgerSeededRef.current = true;
+      void provenanceLedger
+        .appendRevision({
+          graphRevisionId: 1,
+          mutationKind: 'INIT_BASELINE',
+          summary: `Initial baseline (${graphData.nodes.length} nodes, ${graphData.links.length} links)`,
+          actor: 'graphiverse-kernel-v3.1',
+          citedNodeIds: graphData.nodes.slice(0, 5).map(n => n.id),
+          predicateDeltas: computePredicateDelta({ nodes: [], links: [] }, graphData),
+          snapshot: graphData
+        })
+        .then(() => provenanceLedger.verifyIntegrity())
+        .then(res => setChainValid(res.valid));
+    }
+  }, [graphData]);
   const [isSynthesizingSubGraph, setIsSynthesizingSubGraph] = useState<boolean>(false);
 
   // Centrality-Driven D3 Spatial Pattern Reorganization
@@ -852,6 +943,21 @@ const App: React.FC = () => {
         subGraph: generatedSubGraph
       };
 
+      const nextRev = graphRevisionId + 1;
+      setGraphRevisionId(nextRev);
+      void provenanceLedger
+        .appendRevision({
+          graphRevisionId: nextRev,
+          mutationKind: 'SYNTHESIS',
+          summary: `Synthesized microcosm for [${node.label}] (${microNodes.length} nodes)`,
+          actor: 'gemini-cascade-proxy',
+          citedNodeIds: [node.id],
+          predicateDeltas: computePredicateDelta({ nodes: [], links: [] }, generatedSubGraph),
+          snapshot: generatedSubGraph
+        })
+        .then(() => provenanceLedger.verifyIntegrity())
+        .then(res => setChainValid(res.valid));
+
       appendTerminalLog(
         `[GEMINI SUB-GRAPH] Materialized ${microNodes.length} nodes & ${microLinks.length} synapses for [${node.label}]. Diving now...`,
         'KNOWLEDGE_DISCOVERY'
@@ -866,7 +972,7 @@ const App: React.FC = () => {
     } finally {
       setIsSynthesizingSubGraph(false);
     }
-  }, [isSynthesizingSubGraph, graphData.nodes, topic, handleDiveMicrocosm]);
+  }, [isSynthesizingSubGraph, graphData.nodes, topic, handleDiveMicrocosm, graphRevisionId]);
 
   // ============================================================================
   // 2. AUTONOMOUS AETHER AGENT SWARMS
@@ -966,61 +1072,174 @@ const App: React.FC = () => {
       graphSnapshot: graphData
     };
 
-    const mutatedNodes: GraphNode[] = sourceFrame.graphSnapshot.nodes.map(n => ({
-      ...n,
-      group: (n.group + 1) % 6,
-      strength: Math.min(1.0, n.strength * 1.15)
-    }));
+    const baseGraph = sourceFrame.graphSnapshot || graphData;
+    const anchorNode = selectedNode || baseGraph.nodes[0];
+    const interventions = anchorNode
+      ? [
+          {
+            id: `iv-${Date.now()}`,
+            type: 'CLAMP_VALUE' as const,
+            targetNodeId: anchorNode.id,
+            value: Math.max(0.1, Number(((anchorNode.confidence ?? anchorNode.strength ?? 0.8) - 0.45).toFixed(2))),
+            label: `do(${anchorNode.label})`
+          }
+        ]
+      : [];
 
-    const forkNodeId = `fork-hypothesis-${Date.now()}`;
-    const forkNode: GraphNode = {
-      id: forkNodeId,
-      label: 'Counterfactual Invariant Hypothesis',
-      group: 4,
-      description: `Counterfactual branch exploring divergent causality off [${sourceFrame.label}]`,
-      depth: 1,
-      strength: 0.98,
-      continentId: mutatedNodes[0]?.continentId || 'Influences',
-      isExpanded: true,
-      x: 60,
-      y: 60
-    };
-    mutatedNodes.push(forkNode);
-
-    const mutatedLinks: GraphLink[] = [
-      ...sourceFrame.graphSnapshot.links.map(l => ({ ...l, conductivity: 0.95 })),
-      {
-        source: mutatedNodes[0]?.id || forkNodeId,
-        target: forkNodeId,
-        relationship: 'CounterfactualBranch',
-        strength: 0.95,
-        conductivity: 1.0
-      }
-    ];
-
-    const divergentGraph: GraphData = {
-      nodes: mutatedNodes,
-      links: mutatedLinks
-    };
+    const sandbox = runCounterfactualSandbox(
+      baseGraph,
+      graphRevisionId,
+      interventions.map(iv => ({ ...iv, createdAt: Date.now() })),
+      { damping: 0.55, tolerance: 0.001, maxIterations: 40 }
+    );
 
     const fork: CounterfactualFork = {
       id: `fork-${Date.now()}`,
       timestamp: Date.now(),
       sourceFrameId: sourceFrame.id,
-      forkLabel: `Counterfactual Branch @ ${sourceFrame.label}`,
+      forkLabel: `do(${anchorNode?.label || 'Root'}) · ${sandbox.propagationMetrics.terminationReason} (${sandbox.propagationMetrics.iterations} iters)`,
       canonicalSnapshot: {
-        nodes: [...graphData.nodes],
-        links: [...graphData.links]
+        nodes: [...baseGraph.nodes],
+        links: [...baseGraph.links]
       },
-      graphSnapshot: divergentGraph,
-      divergenceNotes: `Side-by-side divergence comparison active: Viewport A (Canonical) vs Viewport B (Counterfactual Fork)`
+      graphSnapshot: sandbox.sandboxGraph,
+      divergenceNotes: `Fixed-point propagation ${sandbox.propagationMetrics.terminationReason} in ${sandbox.propagationMetrics.iterations} iterations (δ=${sandbox.propagationMetrics.maxResidual}).`
     };
+
+    const nextRev = graphRevisionId + 1;
+    setGraphRevisionId(nextRev);
+    void provenanceLedger
+      .appendRevision({
+        graphRevisionId: nextRev,
+        mutationKind: 'COUNTERFACTUAL_DO',
+        summary: fork.forkLabel || 'Counterfactual fork',
+        actor: 'counterfactual-engine-v3.1',
+        citedNodeIds: anchorNode ? [anchorNode.id] : [],
+        predicateDeltas: computePredicateDelta(baseGraph, sandbox.sandboxGraph),
+        snapshot: sandbox.sandboxGraph
+      })
+      .then(() => provenanceLedger.verifyIntegrity())
+      .then(res => setChainValid(res.valid));
 
     setActiveFork(fork);
     setSplitScreen(true);
-    setSystemNotice(`Forked Counterfactual Branch! Comparing Canonical (Viewport A) vs Counterfactual (Viewport B)`);
-    setTimeout(() => setSystemNotice(null), 4000);
-  }, [timelineFrames, currentTimelineIndex, graphData]);
+    setSystemNotice(`Forked do(X) sandbox (${sandbox.propagationMetrics.terminationReason}, ${sandbox.propagationMetrics.iterations} iters, δ=${sandbox.propagationMetrics.maxResidual})`);
+    setTimeout(() => setSystemNotice(null), 4200);
+  }, [timelineFrames, currentTimelineIndex, graphData, selectedNode, graphRevisionId]);
+
+  const triggerDownload = useCallback((filename: string, content: string, mime = 'application/json') => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleExportReplayBundle = useCallback(() => {
+    const bundle = provenanceLedger.exportReplayBundle(topic || 'Knowledge Graph', graphData);
+    triggerDownload(`graphiverse-replay-r${graphRevisionId}.json`, JSON.stringify(bundle, null, 2));
+    setSystemNotice(`Exported Replay Bundle (.json) at Revision #${graphRevisionId}`);
+    setTimeout(() => setSystemNotice(null), 3500);
+  }, [topic, graphData, graphRevisionId, triggerDownload]);
+
+  const handleImportReplayBundle = useCallback(async (jsonText: string) => {
+    try {
+      const parsed = JSON.parse(jsonText);
+      const res = await provenanceLedger.importReplayBundle(parsed);
+      if (!res.ok || !res.bundle) {
+        setChainValid(false);
+        setSystemNotice(`Replay import rejected: ${res.errors[0] || 'Schema/hash check failed'}`);
+        setTimeout(() => setSystemNotice(null), 4500);
+        return;
+      }
+      setChainValid(true);
+      setGraphData(res.bundle.baselineSnapshot);
+      const head = res.bundle.ledgerEntries[res.bundle.ledgerEntries.length - 1];
+      if (head) setGraphRevisionId(head.graphRevisionId);
+      setSystemNotice(`Imported & verified Replay Bundle (${res.bundle.ledgerEntries.length} revisions)`);
+      setTimeout(() => setSystemNotice(null), 4000);
+    } catch {
+      setChainValid(false);
+      setSystemNotice('Replay import rejected: Invalid JSON syntax.');
+      setTimeout(() => setSystemNotice(null), 4000);
+    }
+  }, []);
+
+  const handleExportJsonLd = useCallback(() => {
+    const jsonLd = provenanceLedger.exportJsonLd(topic || 'Knowledge Graph', graphData);
+    triggerDownload(`graphiverse-r${graphRevisionId}.jsonld`, jsonLd, 'application/ld+json');
+    setSystemNotice('Exported JSON-LD linked ontology');
+    setTimeout(() => setSystemNotice(null), 3000);
+  }, [topic, graphData, graphRevisionId, triggerDownload]);
+
+  const handleExportCypher = useCallback(() => {
+    const cypher = provenanceLedger.exportNeo4jCypher(topic || 'Knowledge Graph', graphData);
+    triggerDownload(`graphiverse-r${graphRevisionId}.cypher`, cypher, 'text/plain');
+    setSystemNotice('Exported Neo4j APOC Cypher script');
+    setTimeout(() => setSystemNotice(null), 3000);
+  }, [topic, graphData, graphRevisionId, triggerDownload]);
+
+  const handleScrubRevision = useCallback((revisionId: number) => {
+    const snap = provenanceLedger.getSnapshotAtRevision(revisionId);
+    if (snap) {
+      setGraphData(snap);
+      setSystemNotice(`Time-traveled to checkpoint for Revision #${revisionId}`);
+      setTimeout(() => setSystemNotice(null), 3000);
+    } else {
+      setSystemNotice(`No compacted checkpoint stored at or before Revision #${revisionId}`);
+      setTimeout(() => setSystemNotice(null), 3000);
+    }
+  }, []);
+
+  const handleRatifyHypotheticalNode = useCallback((node: GraphNode) => {
+    const nextGraph = ratifyHypotheticalNode(graphData, node.id);
+    const nextRev = graphRevisionId + 1;
+    setGraphData(nextGraph);
+    setSelectedNode(prev => (prev && prev.id === node.id ? { ...prev, epistemicStatus: 'INFERRED', isGhost: false } : prev));
+    setGraphRevisionId(nextRev);
+    const baseDelta = computePredicateDelta(graphData, nextGraph);
+    void provenanceLedger
+      .appendRevision({
+        graphRevisionId: nextRev,
+        mutationKind: 'RATIFY_HYPOTHETICAL',
+        summary: `Ratified hypothetical node [${node.label}]`,
+        actor: 'user-epistemic-ratifier',
+        citedNodeIds: [node.id],
+        predicateDeltas: { ...baseDelta, ratifiedHypotheticalIds: [node.id] },
+        snapshot: nextGraph
+      })
+      .then(() => provenanceLedger.verifyIntegrity())
+      .then(res => setChainValid(res.valid));
+    setSystemNotice(`Ratified [${node.label}] (Rev #${nextRev})`);
+    setTimeout(() => setSystemNotice(null), 3000);
+  }, [graphData, graphRevisionId]);
+
+  const handleRecordDebateConsensus = useCallback((summary: string, citedNodeIds: string[], consensusScore: number) => {
+    const nextRev = graphRevisionId + 1;
+    setGraphRevisionId(nextRev);
+    void provenanceLedger
+      .appendRevision({
+        graphRevisionId: nextRev,
+        mutationKind: 'DEBATE_CONSENSUS',
+        summary: `${summary} [${Math.round(consensusScore * 100)}%]`,
+        actor: 'multi-agent-quorum-v3.1',
+        citedNodeIds,
+        predicateDeltas: {
+          addedNodes: [],
+          removedNodes: [],
+          addedEdges: [],
+          removedEdges: [],
+          reversedEdges: []
+        },
+        snapshot: graphData
+      })
+      .then(() => provenanceLedger.verifyIntegrity())
+      .then(res => setChainValid(res.valid));
+  }, [graphData, graphRevisionId]);
 
   // ============================================================================
   // 4. HEBBIAN PLASTICITY SYNAPTIC REINFORCEMENT
@@ -3480,47 +3699,89 @@ const App: React.FC = () => {
                   )}
                 >
                   <div className="relative w-full h-full overflow-hidden">
-                    <Graph
-                      data={canonicalViewportData}
-                      onNodeClick={handleNodeClick}
-                      isLoading={loading}
-                      synergyLevel={mission?.synergyLevel || 0}
-                      focusedNodeId={focusedNodeId}
-                      focusTrigger={focusTrigger}
-                      onHoverCoordinates={setHoveredCoordinates}
-                      pinnedNodeId={pinnedNode?.id || null}
-                      onTogglePin={handleTogglePin}
-                      continentConfig={continentConfig}
-                      continentFocusTrigger={continentFocusTrigger}
-                      resetAnchorsTrigger={resetAnchorsTrigger}
-                      onContinentsUpdated={setContinents}
-                      onFocusContinent={handleFocusContinent}
-                      onToggleCollapseContinent={handleToggleCollapseContinent}
-                      diagramParadigm={primaryParadigm}
-                      viewportLabel={splitScreen ? (activeFork ? 'VIEWPORT A · CANONICAL' : 'VIEWPORT A') : undefined}
-                      sharedHoveredNodeId={sharedHoveredNodeId}
-                      onHoverNode={setSharedHoveredNodeId}
-                      activeCausalTrace={activeCausalTrace}
-                      onClearCausalTrace={() => setActiveCausalTrace(null)}
-                      activeSpatialPattern={activeSpatialPattern}
-                      spatialAnchorNodeId={spatialAnchorNodeId || selectedNode?.id || pinnedNode?.id || null}
-                      centralityMap={centralityAnalysis.metrics}
-                      biomimeticConfig={biomimeticConfig}
-                      biomimeticHyphae={activeHyphae}
-                      morphicPulseTimestamp={morphicPulseTimestamp}
-                      chemotacticBeacons={chemotacticBeacons}
-                      onUpdateBeacon={handleUpdateBeacon}
-                      fitViewportTrigger={fitViewportTrigger}
-                      safeInsets={screenProfile.safeInsets}
-                      autoOptimizeScreen={autoOptimizeScreen}
-                      aetherConfig={aetherConfig}
-                      onTriggerAetherPulse={handleTriggerAetherPulse}
-                      onDiveSubGraph={handleDiveMicrocosm}
-                      onReinforceEdge={handleReinforceEdge}
-                      divergenceDiff={topologicalDiff}
-                      divergenceRole="CANONICAL"
-                      showDivergenceHeatmap={showDivergenceHeatmap}
-                    />
+                    {/* Adaptive Renderer Mode Toggle Pill */}
+                    <div
+                      data-testid="renderer-mode-toggle"
+                      className="absolute top-3 left-3 z-[25] flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-950/85 border border-slate-800/90 backdrop-blur-md font-mono text-[9px] uppercase font-bold shadow-lg"
+                    >
+                      {(['AUTO', 'SVG', 'CANVAS_2D'] as const).map(mode => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setRendererOverride(mode)}
+                          className={cn(
+                            'px-2 py-1 rounded-md transition-colors cursor-pointer',
+                            rendererOverride === mode
+                              ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/50'
+                              : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                          )}
+                        >
+                          {mode === 'CANVAS_2D' ? 'Canvas 2D' : mode === 'SVG' ? 'SVG' : `Auto · ${resolvedBackend === 'CANVAS_2D' ? '2D' : 'SVG'}`}
+                        </button>
+                      ))}
+                    </div>
+
+                    {resolvedBackend === 'CANVAS_2D' ? (
+                      <HighScaleCanvas2D
+                        nodes={canonicalViewportData.nodes}
+                        links={canonicalViewportData.links}
+                        selectedNode={selectedNode || pinnedNode}
+                        onSelectNode={handleNodeClick}
+                        divergenceDiff={topologicalDiff}
+                        showDiffHeatmap={showDivergenceHeatmap}
+                        initialCamera={sharedCameraRef.current}
+                        onCameraChange={cam => {
+                          sharedCameraRef.current = cam;
+                        }}
+                        bannerLabel={
+                          rendererOverride === 'CANVAS_2D'
+                            ? 'CANVAS 2D · MANUAL PIN'
+                            : 'CANVAS 2D · AUTO HIGH-SCALE'
+                        }
+                      />
+                    ) : (
+                      <Graph
+                        data={canonicalViewportData}
+                        onNodeClick={handleNodeClick}
+                        isLoading={loading}
+                        synergyLevel={mission?.synergyLevel || 0}
+                        focusedNodeId={focusedNodeId}
+                        focusTrigger={focusTrigger}
+                        onHoverCoordinates={setHoveredCoordinates}
+                        pinnedNodeId={pinnedNode?.id || null}
+                        onTogglePin={handleTogglePin}
+                        continentConfig={continentConfig}
+                        continentFocusTrigger={continentFocusTrigger}
+                        resetAnchorsTrigger={resetAnchorsTrigger}
+                        onContinentsUpdated={setContinents}
+                        onFocusContinent={handleFocusContinent}
+                        onToggleCollapseContinent={handleToggleCollapseContinent}
+                        diagramParadigm={primaryParadigm}
+                        viewportLabel={splitScreen ? (activeFork ? 'VIEWPORT A · CANONICAL' : 'VIEWPORT A') : undefined}
+                        sharedHoveredNodeId={sharedHoveredNodeId}
+                        onHoverNode={setSharedHoveredNodeId}
+                        activeCausalTrace={activeCausalTrace}
+                        onClearCausalTrace={() => setActiveCausalTrace(null)}
+                        activeSpatialPattern={activeSpatialPattern}
+                        spatialAnchorNodeId={spatialAnchorNodeId || selectedNode?.id || pinnedNode?.id || null}
+                        centralityMap={centralityAnalysis.metrics}
+                        biomimeticConfig={biomimeticConfig}
+                        biomimeticHyphae={activeHyphae}
+                        morphicPulseTimestamp={morphicPulseTimestamp}
+                        chemotacticBeacons={chemotacticBeacons}
+                        onUpdateBeacon={handleUpdateBeacon}
+                        fitViewportTrigger={fitViewportTrigger}
+                        safeInsets={screenProfile.safeInsets}
+                        autoOptimizeScreen={autoOptimizeScreen}
+                        aetherConfig={aetherConfig}
+                        onTriggerAetherPulse={handleTriggerAetherPulse}
+                        onDiveSubGraph={handleDiveMicrocosm}
+                        onReinforceEdge={handleReinforceEdge}
+                        divergenceDiff={topologicalDiff}
+                        divergenceRole="CANONICAL"
+                        showDivergenceHeatmap={showDivergenceHeatmap}
+                      />
+                    )}
                   </div>
 
                   {splitScreen && (
@@ -3684,6 +3945,9 @@ const App: React.FC = () => {
                   onDeleteTicket={handleDeleteTicket}
                   architectureProposals={architectureProposals}
                   onRatifyProposal={handleRatifyProposal}
+                  graphLinks={graphData.links}
+                  graphRevisionId={graphRevisionId}
+                  onRecordDebateConsensus={handleRecordDebateConsensus}
                   assets={assets}
                   onCreateAsset={handleCreateAsset}
                   onBindAssetToNode={handleBindAssetToNode}
@@ -3814,7 +4078,7 @@ const App: React.FC = () => {
               initial={{ opacity: 0, y: -20, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -20, scale: 0.95 }}
-              className="absolute top-6 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-2xl bg-slate-950/95 border-2 border-sky-400/80 shadow-[0_0_30px_rgba(14,165,233,0.4)] ring-1 ring-white/20 text-xs font-mono font-bold text-sky-300 flex items-center gap-3 backdrop-blur-3xl"
+              className="absolute top-3 left-1/2 -translate-x-1/2 z-[68] max-w-[calc(100vw-2rem)] px-4 py-2 rounded-2xl bg-slate-950/95 border border-sky-400/80 shadow-[0_0_24px_rgba(14,165,233,0.35)] ring-1 ring-white/15 text-xs font-mono font-bold text-sky-300 flex items-center gap-2.5 backdrop-blur-3xl"
             >
               <AlertCircle className="w-4 h-4 text-sky-400" />
               <span>{systemNotice}</span>
@@ -3871,6 +4135,7 @@ const App: React.FC = () => {
           onDiveMicrocosm={handleDiveMicrocosm}
           onSynthesizeSubGraph={handleSynthesizeSubGraph}
           isSynthesizingSubGraph={isSynthesizingSubGraph}
+          onRatifyHypothetical={handleRatifyHypotheticalNode}
         />
 
         {/* Universal Command Palette (Cmd+K), Shortest-Path Causal Tracer & Time-Travel Snapshots */}
@@ -4050,6 +4315,39 @@ const App: React.FC = () => {
         showDiffHeatmap={showDivergenceHeatmap}
         onToggleDiffHeatmap={() => setShowDivergenceHeatmap(prev => !prev)}
         onFocusEpicenter={handleFocusDivergenceEpicenter}
+        ledgerEntries={ledgerEntries}
+        chainValid={chainValid}
+        onScrubRevision={handleScrubRevision}
+        onExportReplayBundle={handleExportReplayBundle}
+        onImportReplayBundle={handleImportReplayBundle}
+        onExportJsonLd={handleExportJsonLd}
+        onExportCypher={handleExportCypher}
+      />
+
+      <DegradedModeBanner />
+      <TelemetryHud
+        ledgerCount={ledgerEntries.length}
+        chainValid={chainValid}
+        onVerifyChain={() => {
+          void provenanceLedger.verifyIntegrity().then(res => {
+            setChainValid(res.valid);
+            setSystemNotice(
+              res.valid
+                ? `Provenance chain verified (${res.checkedCount} revisions intact)`
+                : `Integrity fault at Rev #${res.brokenAtRevisionId}: ${res.reason || 'hash mismatch'}`
+            );
+            setTimeout(() => setSystemNotice(null), 3800);
+          });
+        }}
+        onCompactLedger={() => {
+          const { evicted } = provenanceLedger.compactLedger();
+          setSystemNotice(
+            evicted > 0
+              ? `Compacted provenance ledger (evicted ${evicted} redundant checkpoint(s))`
+              : 'Provenance ledger already compacted'
+          );
+          setTimeout(() => setSystemNotice(null), 3200);
+        }}
       />
 
       <StudioPalette

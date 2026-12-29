@@ -37,6 +37,7 @@ import {
   OPTICAL_SCALE_STEPS
 } from '../services/viewportOptimizer';
 import { VcrTimelineController } from './VcrTimelineController';
+import { ProvenanceLedgerEntry } from '../services/provenanceLedger';
 
 const CONTROLLED_SOURCE_LICENSE_TEXT = `Controlled Source License
 
@@ -128,6 +129,13 @@ interface SystemFooterProps {
   showDiffHeatmap?: boolean;
   onToggleDiffHeatmap?: () => void;
   onFocusEpicenter?: (nodeId: string) => void;
+  ledgerEntries?: ProvenanceLedgerEntry[];
+  chainValid?: boolean | null;
+  onScrubRevision?: (revisionId: number) => void;
+  onExportReplayBundle?: () => void;
+  onImportReplayBundle?: (jsonText: string) => void;
+  onExportJsonLd?: () => void;
+  onExportCypher?: () => void;
 }
 
 const SystemFooter: React.FC<SystemFooterProps> = ({
@@ -163,7 +171,14 @@ const SystemFooter: React.FC<SystemFooterProps> = ({
   divergenceDiff = null,
   showDiffHeatmap = true,
   onToggleDiffHeatmap,
-  onFocusEpicenter
+  onFocusEpicenter,
+  ledgerEntries = [],
+  chainValid = true,
+  onScrubRevision,
+  onExportReplayBundle,
+  onImportReplayBundle,
+  onExportJsonLd,
+  onExportCypher
 }) => {
   const [showLicenseModal, setShowLicenseModal] = useState(false);
   const [showScreenOptModal, setShowScreenOptModal] = useState(false);
@@ -435,6 +450,13 @@ const SystemFooter: React.FC<SystemFooterProps> = ({
               showDiffHeatmap={showDiffHeatmap}
               onToggleDiffHeatmap={onToggleDiffHeatmap}
               onFocusEpicenter={onFocusEpicenter}
+              ledgerEntries={ledgerEntries}
+              chainValid={chainValid}
+              onScrubRevision={onScrubRevision}
+              onExportReplayBundle={onExportReplayBundle}
+              onImportReplayBundle={onImportReplayBundle}
+              onExportJsonLd={onExportJsonLd}
+              onExportCypher={onExportCypher}
               onClose={() => setShowVcrTimeline(false)}
             />
           </motion.div>

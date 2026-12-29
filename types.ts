@@ -47,7 +47,15 @@ export interface GraphNode extends SimulationNodeDatum {
   subGraph?: GraphData;
   parentMicrocosmId?: string;
   isMicrocosmRoot?: boolean;
+  // Graphiverse v3.0 Epistemological Provenance
+  epistemicStatus?: EpistemicStatus;
+  confidence?: number; // [0, 1]
+  evidenceRefs?: string[];
+  origin?: NodeOrigin;
 }
+
+export type EpistemicStatus = 'OBSERVED' | 'INFERRED' | 'HYPOTHETICAL' | 'CONTESTED';
+export type NodeOrigin = 'USER' | 'AI_DEBATE' | 'COUNTERFACTUAL' | 'SYSTEM';
 
 export interface GraphLink extends SimulationLinkDatum<GraphNode> {
   source: string | GraphNode;
@@ -562,6 +570,7 @@ export interface AetherSwarmConfig {
 }
 
 export interface AetherPulseEvent {
+  id?: string;
   nodeId: string;
   targetNodeId?: string;
   targetNodeX?: number;
@@ -609,8 +618,22 @@ export interface CounterfactualFork {
   divergenceScore?: number; // 0-100%
 }
 
-export type NodeDiffStatus = 'UNCHANGED' | 'ADDED_IN_FORK' | 'REMOVED_IN_FORK' | 'MUTATED';
-export type LinkDiffStatus = 'UNCHANGED' | 'ADDED_SYNAPSE' | 'REMOVED_SYNAPSE' | 'CONDUCTIVITY_DRIFT';
+export type NodeDiffStatus =
+  | 'UNCHANGED'
+  | 'ADDED_IN_FORK'
+  | 'REMOVED_IN_FORK'
+  | 'MUTATED'
+  | 'CONFIDENCE_DRIFT'
+  | 'CLAMPED_INTERVENTION';
+
+export type LinkDiffStatus =
+  | 'UNCHANGED'
+  | 'ADDED_SYNAPSE'
+  | 'REMOVED_SYNAPSE'
+  | 'CONDUCTIVITY_DRIFT'
+  | 'REVERSED_SYNAPSE'
+  | 'PREDICATE_MUTATED'
+  | 'CLAMPED_SEVERED';
 
 export interface NodeDivergenceItem {
   nodeId: string;
@@ -620,6 +643,8 @@ export interface NodeDivergenceItem {
   color: string;
   notes?: string;
   degreeDelta?: number;
+  confidenceDelta?: number;
+  isHypothetical?: boolean;
 }
 
 export interface LinkDivergenceItem {
@@ -627,6 +652,7 @@ export interface LinkDivergenceItem {
   sourceId: string;
   targetId: string;
   relationship: string;
+  previousRelationship?: string;
   status: LinkDiffStatus;
   heatScore: number;
   conductivityDelta: number;
@@ -648,5 +674,155 @@ export interface TopologicalDivergenceDiff {
   mutatedNodeCount: number;
   addedLinkCount: number;
   removedLinkCount: number;
+  reversedLinkCount?: number;
+  predicateMutatedCount?: number;
   meanConductanceDelta: number;
 }
+
+// ============================================================================
+// GRAPHIVERSE v3.0: CAUSAL INTERVENTIONS, BOUNDED DEBATES & DEGRADED MODES
+// ============================================================================
+
+export type CausalInterventionType =
+  | 'SEVER_EDGE'
+  | 'SUPPRESS_NODE'
+  | 'REVERSE_PREDICATE'
+  | 'CLAMP_VALUE'
+  | 'SHOCK_DELTA';
+
+export interface CausalIntervention {
+  id: string;
+  type: CausalInterventionType;
+  targetNodeId?: string;
+  sourceNodeId?: string;
+  targetEdgeTargetId?: string;
+  newPredicate?: string;
+  value?: number; // For CLAMP_VALUE [0,1] or SHOCK_DELTA [-1,1]
+  label: string;
+  createdAt: number;
+}
+
+export interface CounterfactualPropagationMetrics {
+  converged: boolean;
+  terminationReason: 'CONVERGED' | 'MAX_ITERATIONS_CAP';
+  iterations: number;
+  maxIterations: number;
+  tolerance: number;
+  maxResidual: number;
+  clampedNodeIds: string[];
+  affectedNodeCount: number;
+  meanConfidenceShift: number;
+  sanitizationStats: {
+    selfLoopsRemoved: number;
+    parallelEdgesMerged: number;
+    danglingEdgesDropped: number;
+    nonFiniteClamped: number;
+  };
+}
+
+export interface CounterfactualSandboxState {
+  id: string;
+  baseRevisionId: number;
+  baselineSnapshot: GraphData;
+  sandboxGraph: GraphData;
+  interventions: CausalIntervention[];
+  propagationMetrics: CounterfactualPropagationMetrics;
+  hypotheticalNodeIds: string[];
+  createdAt: number;
+}
+
+export type DebateStance = 'PROPOSE' | 'CHALLENGE' | 'EVIDENCE' | 'SYNTHESIZE';
+
+export interface CitationValidationResult {
+  validIds: string[];
+  rejectedIds: string[];
+  groundRatio: number;
+}
+
+export interface DebateRoundBudget {
+  maxRounds: number;
+  maxSubgraphNodes: number;
+  maxSubgraphEdges: number;
+  maxTokensPerRound: number;
+  convergenceEpsilon: number;
+}
+
+export type DebateTerminationReason =
+  | 'RUNNING'
+  | 'CONVERGED'
+  | 'MAX_ROUNDS_REACHED'
+  | 'OSCILLATION_HALTED'
+  | 'STALE_REVISION_BLOCKED'
+  | 'USER_STOPPED';
+
+export interface DebateClaim {
+  id: string;
+  round: number;
+  personaName: string;
+  personaRole: 'RESEARCHER' | 'BUILDER' | 'SKEPTIC' | 'ARBITER';
+  stance: DebateStance;
+  claimText: string;
+  epistemicStatus: EpistemicStatus;
+  confidence: number;
+  confidenceDelta: number;
+  citedNodeIds: string[];
+  rejectedCitedNodeIds: string[];
+  quarantined: boolean;
+  timestamp: number;
+}
+
+export interface DebateRoundRecord {
+  round: number;
+  baseRevisionId: number;
+  subgraphNodeCount: number;
+  subgraphEdgeCount: number;
+  estimatedTokens: number;
+  claims: DebateClaim[];
+  roundSummary: string;
+  consensusScore: number; // [0, 1]
+  consensusDelta: number;
+  stateSignature: string;
+  rejectedCitationCount: number;
+  usedFallback: boolean;
+  timestamp: number;
+}
+
+export interface DebateSessionState {
+  sessionId: string;
+  topic: string;
+  baseRevisionId: number;
+  budget: DebateRoundBudget;
+  rounds: DebateRoundRecord[];
+  seenSignatures: string[];
+  terminationReason: DebateTerminationReason;
+  finalConsensus: number;
+  staleRevisionDetected: boolean;
+  totalRejectedCitations: number;
+  ratified: boolean;
+}
+
+export type DegradedSubsystem =
+  | 'physics'
+  | 'renderer'
+  | 'aiGateway'
+  | 'schemaValidator'
+  | 'simulation';
+
+export interface DegradedModeEntry {
+  subsystem: DegradedSubsystem;
+  severity: 'info' | 'warning' | 'error';
+  label: string;
+  reason: string;
+  since: number;
+}
+
+export type DegradedModeRegistry = Partial<Record<DegradedSubsystem, DegradedModeEntry>>;
+
+export interface PhysicsTopologyDiff {
+  addedNodes: Array<{ index: number; x: number; y: number; mass: number; group: number; fx: number; fy: number }>;
+  removedNodeIndices: number[];
+  addedLinks: Array<{ sourceIdx: number; targetIdx: number; desiredDist: number; strength: number }>;
+  removedLinkIndices: number[];
+  topologyRevision: number;
+}
+

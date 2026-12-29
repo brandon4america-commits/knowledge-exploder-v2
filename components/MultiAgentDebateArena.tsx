@@ -1,13 +1,19 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Users, ShieldCheck, Cpu, Sparkles, MessageSquare, CheckCircle2, ArrowRight, Zap, RefreshCw, Layers } from 'lucide-react';
-import { SystemArchitectureProposal, SovereignQuorumProposal } from '../types';
+import { SystemArchitectureProposal, SovereignQuorumProposal, GraphNode, GraphLink, DebateSessionState } from '../types';
+import { createDebateSession, executeParallelBoundedDebateRound, ParallelDebateProgress } from '../services/boundedDebateEngine';
 import { cn } from '../lib/utils';
 
 interface MultiAgentDebateArenaProps {
   proposals: SystemArchitectureProposal[];
   onRatifyProposal: (proposalId: string) => void;
   onProposeNewRFC?: () => void;
+  topic?: string;
+  graphNodes?: GraphNode[];
+  graphLinks?: GraphLink[];
+  graphRevisionId?: number;
+  onRecordDebateConsensus?: (summary: string, citedNodeIds: string[], consensusScore: number) => void;
 }
 
 interface DebateArgument {
@@ -24,10 +30,19 @@ interface DebateArgument {
 export const MultiAgentDebateArena: React.FC<MultiAgentDebateArenaProps> = ({
   proposals,
   onRatifyProposal,
-  onProposeNewRFC
+  onProposeNewRFC,
+  topic = 'Knowledge Graph',
+  graphNodes = [],
+  graphLinks = [],
+  graphRevisionId = 1,
+  onRecordDebateConsensus
 }) => {
   const [activeRfcId, setActiveRfcId] = useState<string>(proposals[0]?.id || 'RFC-201');
-  const [isDebating, setIsDebating] = useState<boolean>(true);
+  const [isDebating, setIsDebating] = useState<boolean>(false);
+  const [boundedSession, setBoundedSession] = useState<DebateSessionState | null>(null);
+  const [isRunningRound, setIsRunningRound] = useState<boolean>(false);
+  const [streamProgress, setStreamProgress] = useState<ParallelDebateProgress | null>(null);
+  const argSeqRef = useRef<number>(100);
 
   // Active RFC selected
   const activeProposal = useMemo(() => {
@@ -131,8 +146,9 @@ export const MultiAgentDebateArena: React.FC<MultiAgentDebateArenaProps> = ({
         ? researcherQuotes[Math.floor(Math.random() * researcherQuotes.length)]
         : builderQuotes[Math.floor(Math.random() * builderQuotes.length)];
 
+      argSeqRef.current += 1;
       const newArg: DebateArgument = {
-        id: `arg-${Date.now()}`,
+        id: `arg-${Date.now()}-${argSeqRef.current}`,
         agentName,
         agentRole: role,
         color: isResearcher ? '#38bdf8' : '#fbbf24',
@@ -161,8 +177,79 @@ export const MultiAgentDebateArena: React.FC<MultiAgentDebateArenaProps> = ({
     return () => clearInterval(debateTimer);
   }, [isDebating, activeProposal]);
 
+  const handleRunBoundedRound = async () => {
+    if (isRunningRound || graphNodes.length === 0) return;
+    setIsRunningRound(true);
+    setStreamProgress(null);
+    try {
+      const activeSession =
+        boundedSession && boundedSession.terminationReason === 'RUNNING' && boundedSession.baseRevisionId === graphRevisionId
+          ? boundedSession
+          : createDebateSession(topic || activeProposal.title, graphRevisionId);
+      const updated = await executeParallelBoundedDebateRound(
+        activeSession,
+        { nodes: graphNodes, links: graphLinks },
+        graphRevisionId,
+        graphNodes[0]?.id || null,
+        {
+          onPartialUpdate: progress => {
+            setStreamProgress(progress);
+            const pct = Math.round(progress.partialConsensus * 100);
+            setQuorum(q => ({
+              ...q,
+              consensusPercent: pct,
+              researcherVotesAye: Math.min(50, Math.round(pct * 0.5)),
+              builderVotesAye: Math.min(50, Math.round(pct * 0.5)),
+              status: 'DELIBERATING'
+            }));
+          }
+        }
+      );
+      setBoundedSession(updated);
+      const latestRound = updated.rounds[updated.rounds.length - 1];
+      if (latestRound) {
+        const mapped: DebateArgument[] = latestRound.claims.map((c, idx) => {
+          argSeqRef.current += 1;
+          return {
+            id: `${c.id}-${argSeqRef.current}-${idx}`,
+            agentName: c.personaName,
+            agentRole: c.personaRole === 'BUILDER' ? 'BUILDER' : 'RESEARCHER',
+            color: c.quarantined ? '#f87171' : c.personaRole === 'BUILDER' ? '#fbbf24' : '#38bdf8',
+            argumentText: c.quarantined
+              ? `[QUARANTINED · Uncited/Invalid ID] ${c.claimText}`
+              : `${c.claimText}${c.citedNodeIds.length > 0 ? ` [${c.citedNodeIds.join(', ')}]` : ''}`,
+            timestamp: new Date(latestRound.timestamp).toLocaleTimeString('en-US', { hour12: false }),
+            stance: c.stance === 'SYNTHESIZE' ? 'RATIFY' : c.stance === 'CHALLENGE' ? 'REFINE' : 'VALIDATE',
+            confidenceScore: c.confidence
+          };
+        });
+        setArgumentsLog(prev => [...mapped, ...prev].slice(0, 18));
+        const pct = Math.round(updated.finalConsensus * 100);
+        setQuorum(q => ({
+          ...q,
+          consensusPercent: pct,
+          researcherVotesAye: Math.min(50, Math.round(pct * 0.5)),
+          builderVotesAye: Math.min(50, Math.round(pct * 0.5)),
+          status: updated.terminationReason === 'CONVERGED' ? 'PASSED' : 'DELIBERATING'
+        }));
+      }
+    } finally {
+      setIsRunningRound(false);
+    }
+  };
+
   const handleExecuteRatification = () => {
     onRatifyProposal(activeProposal.id);
+    if (onRecordDebateConsensus) {
+      const cited = boundedSession
+        ? Array.from(new Set(boundedSession.rounds.flatMap(r => r.claims.flatMap(c => c.citedNodeIds))))
+        : graphNodes.slice(0, 3).map(n => n.id);
+      onRecordDebateConsensus(
+        `Ratified ${activeProposal.id}: ${activeProposal.title}${boundedSession ? ` (${boundedSession.terminationReason})` : ''}`,
+        cited,
+        boundedSession?.finalConsensus || quorum.consensusPercent / 100
+      );
+    }
     setQuorum(q => ({
       ...q,
       researcherVotesAye: 50,
@@ -212,6 +299,17 @@ export const MultiAgentDebateArena: React.FC<MultiAgentDebateArenaProps> = ({
 
           <button
             type="button"
+            disabled={isRunningRound || graphNodes.length === 0}
+            onClick={handleRunBoundedRound}
+            className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-50 border border-emerald-400/60 text-emerald-200 text-[10px] font-bold uppercase flex items-center gap-1.5 cursor-pointer transition-colors"
+            title="Run one bounded, citation-grounded multi-agent round (maxRounds / Δconsensus / oscillation guarded)"
+          >
+            <Zap className="w-3.5 h-3.5 text-emerald-400" />
+            <span>{isRunningRound ? 'Running Round…' : 'Run Bounded Round'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsDebating(!isDebating)}
             className={cn(
               'px-3 py-1.5 rounded-lg border text-[10px] font-bold uppercase flex items-center gap-1.5 cursor-pointer transition-colors',
@@ -219,10 +317,47 @@ export const MultiAgentDebateArena: React.FC<MultiAgentDebateArenaProps> = ({
             )}
           >
             <RefreshCw className={cn('w-3.5 h-3.5', isDebating && 'animate-spin text-amber-400')} />
-            <span>{isDebating ? 'Deliberating' : 'Paused'}</span>
+            <span>{isDebating ? 'Auto Stream' : 'Manual'}</span>
           </button>
         </div>
       </div>
+
+      {(boundedSession || streamProgress) && (
+        <div className="px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] font-mono">
+          {boundedSession && (
+            <>
+              <span className="text-slate-400">
+                Rev <strong className="text-white">#{boundedSession.baseRevisionId}</strong>
+              </span>
+              <span className="text-slate-400">
+                Round <strong className="text-sky-300">{boundedSession.rounds.length}/{boundedSession.budget.maxRounds}</strong>
+              </span>
+              <span className="text-slate-400">
+                Consensus <strong className="text-emerald-300">{(boundedSession.finalConsensus * 100).toFixed(1)}%</strong>
+              </span>
+              <span className="text-slate-400">
+                Rejected <strong className={boundedSession.totalRejectedCitations > 0 ? 'text-rose-400' : 'text-emerald-400'}>{boundedSession.totalRejectedCitations}</strong>
+              </span>
+            </>
+          )}
+          {streamProgress && (
+            <span className="text-cyan-300">
+              Stream <strong>{streamProgress.completed}/{streamProgress.total}</strong> · {streamProgress.elapsedMs}ms · Cache {streamProgress.cacheHits}/{streamProgress.cacheHits + streamProgress.cacheMisses}
+            </span>
+          )}
+          {boundedSession && (
+            <span className={cn(
+              'px-1.5 py-0.5 rounded font-bold uppercase text-[9px] ml-auto',
+              boundedSession.terminationReason === 'CONVERGED' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' :
+              boundedSession.terminationReason === 'OSCILLATION_HALTED' || boundedSession.terminationReason === 'STALE_REVISION_BLOCKED'
+                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+            )}>
+              {boundedSession.terminationReason}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Main Split Body */}
       <div className="flex-1 grid grid-cols-12 gap-4 min-h-0 overflow-hidden">
@@ -356,7 +491,7 @@ export const MultiAgentDebateArena: React.FC<MultiAgentDebateArenaProps> = ({
                       <span className="font-bold" style={{ color: arg.color }}>
                         {arg.agentName}
                       </span>
-                      <span className="px-1.5 py-0.2 rounded bg-slate-950 border border-slate-800 text-slate-400">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
                         {arg.agentRole}
                       </span>
                     </div>

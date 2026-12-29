@@ -48,6 +48,8 @@ export function initializeAetherAgents(
 }
 
 export interface AetherPulseEvent {
+  id?: string;
+  agentId?: string;
   nodeId: string;
   x: number;
   y: number;
@@ -55,6 +57,8 @@ export interface AetherPulseEvent {
   color: string;
   timestamp: number;
 }
+
+let globalPulseSequence = 0;
 
 export function stepAetherSwarm(
   agents: AetherAgent[],
@@ -118,7 +122,10 @@ export function stepAetherSwarm(
         agent.pulseTimer += 1;
         if (agent.pulseTimer > 100 && config.autonomousHomeostasis) {
           agent.pulseTimer = 0;
+          globalPulseSequence += 1;
           pulseEvents.push({
+            id: `pulse-${agent.id}-${now}-${globalPulseSequence}-${Math.random().toString(36).slice(2, 7)}`,
+            agentId: agent.id,
             nodeId: target.id,
             x: target.x,
             y: target.y,

@@ -55,6 +55,7 @@ interface InsightOverlayProps {
   onDiveMicrocosm?: (node: GraphNode) => void;
   onSynthesizeSubGraph?: (node: GraphNode) => void;
   isSynthesizingSubGraph?: boolean;
+  onRatifyHypothetical?: (node: GraphNode) => void;
 }
 
 const InsightOverlay: React.FC<InsightOverlayProps> = ({
@@ -80,7 +81,8 @@ const InsightOverlay: React.FC<InsightOverlayProps> = ({
   centralityMetrics = null,
   onDiveMicrocosm,
   onSynthesizeSubGraph,
-  isSynthesizingSubGraph = false
+  isSynthesizingSubGraph = false,
+  onRatifyHypothetical
 }) => {
   const semanticNeighbors = selectedNode && allNodes.length > 1
     ? querySemanticProximity(allNodes, selectedNode.id, 3)
@@ -119,8 +121,8 @@ const InsightOverlay: React.FC<InsightOverlayProps> = ({
           exit={{ x: studioOpen ? -60 : 100, opacity: 0 }}
           transition={{ type: 'spring', damping: 28, stiffness: 180 }}
           className={cn(
-            'absolute top-14 max-h-[calc(100%-125px)] bg-slate-950/95 backdrop-blur-3xl border border-sky-400/70 rounded-2xl shadow-[0_16px_50px_rgba(0,0,0,0.85)] z-40 overflow-hidden flex flex-col max-w-[calc(100vw-2rem)]',
-            studioOpen ? 'left-4 w-[360px] xl:w-[390px]' : 'right-4 w-[380px] xl:w-[430px]'
+            'absolute top-16 max-h-[calc(100%-156px)] bg-slate-950/95 backdrop-blur-3xl border border-sky-400/70 rounded-2xl shadow-[0_16px_50px_rgba(0,0,0,0.85)] z-[42] overflow-hidden flex flex-col max-w-[calc(100vw-2rem)]',
+            studioOpen ? 'left-4 w-[min(360px,calc(100vw-2rem))] xl:w-[390px]' : 'right-4 w-[min(380px,calc(100vw-2rem))] xl:w-[420px]'
           )}
         >
           {selectedNode.isGhost ? (
@@ -222,6 +224,22 @@ const InsightOverlay: React.FC<InsightOverlayProps> = ({
                   <p className="text-slate-200 font-medium text-xs leading-relaxed">
                     {selectedNode.description}
                   </p>
+                  {selectedNode.epistemicStatus === 'HYPOTHETICAL' && (
+                    <div className="mt-2.5 pt-2 border-t border-fuchsia-500/30 flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono uppercase font-bold text-fuchsia-300">
+                        Hypothetical · Unratified
+                      </span>
+                      {onRatifyHypothetical && (
+                        <button
+                          type="button"
+                          onClick={() => onRatifyHypothetical(selectedNode)}
+                          className="px-2.5 py-1 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/35 border border-fuchsia-400/60 text-fuchsia-100 text-[10px] font-mono font-bold uppercase cursor-pointer"
+                        >
+                          Ratify Node
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Centrality Metrics & Spatial Pattern Reorganization Panel */}

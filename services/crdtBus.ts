@@ -13,6 +13,7 @@ import {
   WorkspaceSnapshot,
   GraphData
 } from '../types';
+import { telemetryBus } from './telemetryBus';
 
 export type CRDTEntityType =
   | 'whiteboardElements'
@@ -108,8 +109,8 @@ class CRDTStateBus {
           lamport: this.tickLamport(),
           peerId: this.peerId
         });
-      } catch (err) {
-        console.warn('[CRDT] BroadcastChannel unavailable, running in local-memory mode', err);
+      } catch {
+        // BroadcastChannel unavailable in sandboxed/headless environments; fall back silently
       }
     }
   }
@@ -468,17 +469,149 @@ class CRDTStateBus {
     };
   }
 
+  private tombstonesPrunedTotal = 0;
+  private mergedCountTotal = 0;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly IDB_NAME = 'graphiverse_crdt_v32';
+  private static readonly IDB_STORE = 'crdt_snapshots';
+
+  /** Deterministic tombstone pruning preserving active Lamport horizon. */
+  public pruneTombstones(maxAgeMs = 1000 * 60 * 60 * 24 * 7, maxKeepPerStore = 64): number {
+    const cutoff = Date.now() - maxAgeMs;
+    let pruned = 0;
+    const keys: CRDTEntityType[] = ['whiteboardElements', 'whiteboardConnections', 'codeFiles', 'tickets', 'assets'];
+    for (const k of keys) {
+      const store = this.stores[k];
+      for (const [id, tomb] of Array.from(store.removes.entries())) {
+        if (tomb.timestamp < cutoff) {
+          store.removes.delete(id);
+          pruned += 1;
+        }
+      }
+      if (store.removes.size > maxKeepPerStore) {
+        const sorted = Array.from(store.removes.entries()).sort((a, b) => a[1].lamport - b[1].lamport);
+        const dropCount = sorted.length - maxKeepPerStore;
+        for (let i = 0; i < dropCount; i++) {
+          store.removes.delete(sorted[i][0]);
+          pruned += 1;
+        }
+      }
+    }
+    if (pruned > 0) {
+      this.tombstonesPrunedTotal += pruned;
+      telemetryBus.recordStorageTelemetry({
+        crdtLamport: this.lamport,
+        crdtTombstonesPruned: this.tombstonesPrunedTotal
+      });
+    }
+    return pruned;
+  }
+
+  private schedulePersist(): void {
+    if (typeof indexedDB === 'undefined') return;
+    if (this.persistTimer !== null) clearTimeout(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void this.persistToIndexedDb();
+    }, 350);
+  }
+
+  public async persistToIndexedDb(): Promise<boolean> {
+    if (typeof indexedDB === 'undefined') return false;
+    try {
+      this.pruneTombstones();
+      const payload = this.exportSerializedState();
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open(CRDTStateBus.IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains(CRDTStateBus.IDB_STORE)) {
+            d.createObjectStore(CRDTStateBus.IDB_STORE, { keyPath: 'key' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(CRDTStateBus.IDB_STORE, 'readwrite');
+        tx.objectStore(CRDTStateBus.IDB_STORE).put({ key: 'head', state: payload, savedAt: Date.now() });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      telemetryBus.recordStorageTelemetry({
+        crdtLamport: this.lamport,
+        crdtTombstonesPruned: this.tombstonesPrunedTotal
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async hydrateAndReconcileFromIndexedDb(): Promise<{ merged: boolean; mergedItems: number }> {
+    if (typeof indexedDB === 'undefined') return { merged: false, mergedItems: 0 };
+    try {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open(CRDTStateBus.IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains(CRDTStateBus.IDB_STORE)) {
+            d.createObjectStore(CRDTStateBus.IDB_STORE, { keyPath: 'key' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const row = await new Promise<{ key: string; state: SerializedCRDTState } | undefined>((resolve, reject) => {
+        const tx = db.transaction(CRDTStateBus.IDB_STORE, 'readonly');
+        const req = tx.objectStore(CRDTStateBus.IDB_STORE).get('head');
+        req.onsuccess = () => resolve(req.result as { key: string; state: SerializedCRDTState } | undefined);
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+      if (!row?.state) return { merged: false, mergedItems: 0 };
+
+      const s = row.state;
+      const mergedItems =
+        s.whiteboardElements.adds.length +
+        s.whiteboardConnections.adds.length +
+        s.codeFiles.adds.length +
+        s.tickets.adds.length +
+        s.assets.adds.length;
+
+      this.mergeSerializedState(s);
+      this.mergedCountTotal += mergedItems;
+      telemetryBus.recordStorageTelemetry({
+        crdtLamport: this.lamport,
+        crdtMergedCount: this.mergedCountTotal,
+        lastReconciledAt: Date.now()
+      });
+      return { merged: true, mergedItems };
+    } catch {
+      return { merged: false, mergedItems: 0 };
+    }
+  }
+
   private notifyListeners(entityType: CRDTEntityType, action: 'ADD' | 'UPDATE' | 'REMOVE' | 'SYNC') {
+    if (action !== 'SYNC') {
+      this.schedulePersist();
+    }
+    telemetryBus.recordStorageTelemetry({ crdtLamport: this.lamport });
     this.listeners.forEach(fn => {
       try {
         fn(entityType, action);
-      } catch (e) {
-        console.error('[CRDT] Listener threw error:', e);
+      } catch {
+        // Isolate subscriber errors
       }
     });
   }
 
   public destroy() {
+    if (this.persistTimer !== null) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
     this.listeners.clear();
     if (this.channel) {
       this.channel.close();

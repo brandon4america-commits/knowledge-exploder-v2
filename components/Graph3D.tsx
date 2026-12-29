@@ -12,6 +12,9 @@ import { Box, RotateCcw, Sparkles, Eye, Layers } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GraphNode, GraphLink, KnowledgeContinent, CausalPathTrace } from '../types';
 import { computeQuantumTensorResonance } from '../services/quantumTensorEngine';
+import { HighScaleCanvas2D } from './HighScaleCanvas2D';
+import { degradedModeRegistry } from '../services/degradedModeRegistry';
+import { telemetryBus } from '../services/telemetryBus';
 
 interface Graph3DProps {
   nodes: GraphNode[];
@@ -67,6 +70,7 @@ export const Graph3D: React.FC<Graph3DProps> = ({
   const [particleSpeed, setParticleSpeed] = useState<number>(1.2);
   const [isSoftwareGl, setIsSoftwareGl] = useState<boolean>(false);
   const [isFallback3D, setIsFallback3D] = useState<boolean>(false);
+  const [contextLost, setContextLost] = useState<boolean>(false);
   const [hullMode, setHullMode] = useState<'MARCHING_CUBES' | 'CONVEX_HULL'>('MARCHING_CUBES');
   const [dofBloomEnabled, setDofBloomEnabled] = useState<boolean>(true);
   const [gazeParallaxEnabled, setGazeParallaxEnabled] = useState<boolean>(true);
@@ -471,6 +475,27 @@ export const Graph3D: React.FC<Graph3DProps> = ({
     mountEl.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
+    const handleContextLost = (ev: Event) => {
+      ev.preventDefault();
+      setContextLost(true);
+      telemetryBus.recordPhysicsFrame({ activeBackend: 'Canvas2D' });
+      telemetryBus.logWatchdog('fallback', 'WebGL context lost — switched seamlessly to Canvas 2D renderer.');
+      degradedModeRegistry.setDegraded({
+        subsystem: 'renderer',
+        severity: 'warning',
+        label: 'Canvas 2D Fallback',
+        reason: 'WebGL context was lost; rendering identical semantic layers on High-DPI Canvas 2D.'
+      });
+    };
+    const handleContextRestored = () => {
+      setContextLost(false);
+      telemetryBus.recordPhysicsFrame({ activeBackend: 'WebGL' });
+      degradedModeRegistry.clearDegraded('renderer');
+    };
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost, false);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored, false);
+    telemetryBus.recordPhysicsFrame({ activeBackend: 'WebGL' });
+
     // Scene with Holographic Depth Fog
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#020617');
@@ -654,6 +679,8 @@ export const Graph3D: React.FC<Graph3DProps> = ({
     return () => {
       cancelAnimationFrame(animId);
       window.removeEventListener('resize', handleResize);
+      renderer?.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      renderer?.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
 
       marchingBlobsRef.current = [];
       if (nodeMeshGroupRef.current) disposeGroup(nodeMeshGroupRef.current);
@@ -1041,6 +1068,18 @@ export const Graph3D: React.FC<Graph3DProps> = ({
       onSelectNode(hoveredNode);
     }
   };
+
+  if (contextLost) {
+    return (
+      <HighScaleCanvas2D
+        nodes={nodes}
+        links={links}
+        selectedNode={selectedNode}
+        onSelectNode={onSelectNode}
+        bannerLabel="CANVAS 2D FALLBACK (WEBGL CONTEXT LOST)"
+      />
+    );
+  }
 
   return (
     <div

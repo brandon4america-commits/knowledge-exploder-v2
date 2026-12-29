@@ -2752,11 +2752,20 @@ const Graph: React.FC<GraphProps> = ({
               handleTriggerHomeostaticPulse();
             });
 
+            const wallNow = Date.now();
             setAetherPulses(prev => {
-              const fresh = [...prev, ...pulseEvents].filter(
-                item => now - item.timestamp < 2500
-              );
-              return fresh;
+              const seen = new Set<string>();
+              const fresh: AetherPulseEvent[] = [];
+              for (const item of [...prev, ...pulseEvents]) {
+                if (wallNow - item.timestamp < 2500) {
+                  const id = item.id || `pulse-${item.timestamp}-${item.agentId || 'ag'}-${item.nodeId}-${item.x}-${item.y}`;
+                  if (!seen.has(id)) {
+                    seen.add(id);
+                    fresh.push(item);
+                  }
+                }
+              }
+              return fresh.slice(-40);
             });
           }
         }

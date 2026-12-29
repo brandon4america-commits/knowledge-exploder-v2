@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Play,
   Pause,
@@ -7,13 +7,17 @@ import {
   GitBranch,
   History,
   X,
-  Clock,
-  Sparkles,
   Flame,
-  Target
+  Target,
+  Download,
+  Upload,
+  ShieldCheck,
+  Database,
+  FileJson
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { CausalTimelineFrame, CounterfactualFork, TopologicalDivergenceDiff } from '../types';
+import { ProvenanceLedgerEntry } from '../services/provenanceLedger';
 
 interface VcrTimelineControllerProps {
   frames?: CausalTimelineFrame[];
@@ -31,6 +35,14 @@ interface VcrTimelineControllerProps {
   showDiffHeatmap?: boolean;
   onToggleDiffHeatmap?: () => void;
   onFocusEpicenter?: (nodeId: string) => void;
+  // Graphiverse v3.1: Provenance Ledger Time-Travel & Replay Export/Import
+  ledgerEntries?: ProvenanceLedgerEntry[];
+  chainValid?: boolean | null;
+  onScrubRevision?: (revisionId: number) => void;
+  onExportReplayBundle?: () => void;
+  onImportReplayBundle?: (jsonText: string) => void;
+  onExportJsonLd?: () => void;
+  onExportCypher?: () => void;
 }
 
 export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
@@ -48,8 +60,17 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
   divergenceDiff = null,
   showDiffHeatmap = true,
   onToggleDiffHeatmap,
-  onFocusEpicenter
+  onFocusEpicenter,
+  ledgerEntries = [],
+  chainValid = true,
+  onScrubRevision,
+  onExportReplayBundle,
+  onImportReplayBundle,
+  onExportJsonLd,
+  onExportCypher
 }) => {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const activeIndex =
     typeof currentFrameIndex === 'number'
       ? currentFrameIndex
@@ -59,19 +80,49 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
   const handleSelect = onSelectFrameIndex || onSelectFrame || (() => {});
   const currentFrame = frames[activeIndex] || frames[frames.length - 1];
   const totalFrames = frames.length;
+  const latestRevision = ledgerEntries[ledgerEntries.length - 1];
+
+  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !onImportReplayBundle) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        onImportReplayBundle(reader.result);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
 
   return (
     <div className="bg-[#07090e]/95 backdrop-blur-md border border-slate-800 rounded-xl shadow-[0_12px_36px_rgba(0,0,0,0.85)] p-3 text-slate-100 select-none font-mono text-xs max-w-2xl w-full mx-auto">
       {/* Header bar */}
       <div className="flex items-center justify-between pb-2 border-b border-slate-800/80 mb-2">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <History className="w-3.5 h-3.5 text-cyan-400" />
           <span className="font-bold uppercase tracking-wider text-[11px] text-cyan-300">
-            Time-Domain Causal VCR Controller
+            Time-Travel &amp; Diff Inspector
           </span>
           {activeFork && (
-            <span className="px-1.5 py-0.2 rounded bg-purple-500/20 border border-purple-400/50 text-purple-300 text-[9px] font-bold">
+            <span className="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-400/50 text-purple-300 text-[9px] font-bold">
               Fork: {activeFork.branchName || activeFork.forkLabel || 'Counterfactual'}
+            </span>
+          )}
+          {ledgerEntries.length > 0 && (
+            <span
+              className={cn(
+                'px-1.5 py-0.5 rounded border text-[9px] font-bold flex items-center gap-1',
+                chainValid === false
+                  ? 'bg-rose-500/20 border-rose-400/50 text-rose-300'
+                  : 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+              )}
+              title={latestRevision ? `Head Hash: ${latestRevision.entryHash}` : 'Provenance Chain'}
+            >
+              <ShieldCheck className="w-2.5 h-2.5" />
+              {chainValid === false
+                ? 'Chain Broken'
+                : `R#${latestRevision?.graphRevisionId ?? 0} Verified`}
             </span>
           )}
         </div>
@@ -86,7 +137,8 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1 rounded text-slate-500 hover:text-white hover:bg-slate-800/80 transition-colors"
+              className="p-1 rounded text-slate-500 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer"
+              aria-label="Close Time-Travel Inspector"
             >
               <X className="w-3 h-3" />
             </button>
@@ -111,7 +163,7 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
         />
       </div>
 
-      {/* Dynamic Divergence Diff Telemetry Tray */}
+      {/* Dynamic Divergence Diff Telemetry Tray (FIXED flat TopologicalDivergenceDiff fields) */}
       {divergenceDiff && (
         <div className="mb-2.5 p-2 rounded-lg bg-slate-900/90 border border-purple-500/30 flex flex-wrap items-center justify-between gap-2 text-[10px]">
           <div className="flex items-center gap-2">
@@ -120,12 +172,15 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
               <span>DIVERGENCE: {divergenceDiff.divergenceScore.toFixed(0)}%</span>
             </span>
             <div className="flex items-center gap-1.5 text-slate-400 tabular-nums">
-              <span className="text-emerald-400" title="Nodes Added in Fork">+{divergenceDiff.summary.addedInForkCount}N</span>
-              <span className="text-rose-400" title="Nodes Removed in Fork">-{divergenceDiff.summary.removedInForkCount}N</span>
-              <span className="text-amber-400" title="Nodes Mutated">~{divergenceDiff.summary.mutatedCount}N</span>
+              <span className="text-emerald-400" title="Nodes Added in Fork">+{divergenceDiff.addedNodeCount}N</span>
+              <span className="text-rose-400" title="Nodes Removed in Fork">-{divergenceDiff.removedNodeCount}N</span>
+              <span className="text-amber-400" title="Nodes Mutated">~{divergenceDiff.mutatedNodeCount}N</span>
               <span className="text-slate-600">|</span>
-              <span className="text-cyan-400" title="Synapses Added">+{divergenceDiff.summary.addedSynapseCount}L</span>
-              <span className="text-pink-400" title="Synapses Pruned">-{divergenceDiff.summary.removedSynapseCount}L</span>
+              <span className="text-cyan-400" title="Synapses Added">+{divergenceDiff.addedLinkCount}L</span>
+              <span className="text-pink-400" title="Synapses Removed">-{divergenceDiff.removedLinkCount}L</span>
+              {(divergenceDiff.reversedLinkCount ?? 0) > 0 && (
+                <span className="text-amber-300" title="Directed Edges Reversed">⇄{divergenceDiff.reversedLinkCount}</span>
+              )}
             </div>
           </div>
 
@@ -135,10 +190,10 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
                 type="button"
                 onClick={onToggleDiffHeatmap}
                 className={cn(
-                  "px-2 py-0.5 rounded border text-[9px] uppercase font-bold transition-all cursor-pointer flex items-center gap-1",
+                  'px-2 py-0.5 rounded border text-[9px] uppercase font-bold transition-all cursor-pointer flex items-center gap-1',
                   showDiffHeatmap
-                    ? "bg-amber-500/25 border-amber-400 text-amber-200 shadow-[0_0_8px_rgba(245,158,11,0.3)]"
-                    : "bg-slate-950 border-slate-700 text-slate-400 hover:text-white"
+                    ? 'bg-amber-500/25 border-amber-400 text-amber-200 shadow-[0_0_8px_rgba(245,158,11,0.3)]'
+                    : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-white'
                 )}
                 title="Toggle dynamic chromatic divergence heatmap overlay"
               >
@@ -147,12 +202,12 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
               </button>
             )}
 
-            {divergenceDiff.divergenceEpicenterNodeId && onFocusEpicenter && (
+            {divergenceDiff.epicenterNodeId && onFocusEpicenter && (
               <button
                 type="button"
-                onClick={() => onFocusEpicenter(divergenceDiff.divergenceEpicenterNodeId!)}
+                onClick={() => onFocusEpicenter(divergenceDiff.epicenterNodeId!)}
                 className="px-2 py-0.5 rounded border border-rose-400/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/35 text-[9px] uppercase font-bold transition-all cursor-pointer flex items-center gap-1 shadow-[0_0_8px_rgba(244,63,94,0.3)]"
-                title={`Pan camera directly to divergence epicenter node [${divergenceDiff.divergenceEpicenterNodeId}]`}
+                title={`Pan camera directly to divergence epicenter node [${divergenceDiff.epicenterNodeId}]`}
               >
                 <Target className="w-2.5 h-2.5 text-rose-300" />
                 <span>Epicenter</span>
@@ -162,7 +217,24 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
         </div>
       )}
 
-      {/* Transport Controls + Fork CTA */}
+      {/* Provenance Revision Pills (when ledger populated) */}
+      {ledgerEntries.length > 0 && onScrubRevision && (
+        <div className="mb-2.5 flex items-center gap-1 overflow-x-auto pb-1">
+          {ledgerEntries.slice(-8).map(entry => (
+            <button
+              key={entry.graphRevisionId}
+              type="button"
+              onClick={() => onScrubRevision(entry.graphRevisionId)}
+              title={`${entry.mutationKind} · ${entry.summary}\nHash: ${entry.entryHash}`}
+              className="shrink-0 px-2 py-0.5 rounded bg-slate-900 hover:bg-cyan-950/50 border border-slate-700 hover:border-cyan-400/60 text-[9px] text-slate-300 cursor-pointer transition-colors"
+            >
+              R#{entry.graphRevisionId} {entry.mutationKind.split('_')[0]}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Transport Controls + Export/Import + Fork CTA */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <button
@@ -197,15 +269,59 @@ export const VcrTimelineController: React.FC<VcrTimelineControllerProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
-          {currentFrame?.metrics && (
-            <div className="hidden sm:flex items-center gap-2 text-[10px] text-slate-400 tabular-nums">
-              <span>{currentFrame.metrics.nodeCount}N</span>
-              <span>·</span>
-              <span>{currentFrame.metrics.linkCount}L</span>
-              <span>·</span>
-              <span className="text-emerald-400">G: {(currentFrame.metrics.avgConductivity * 100).toFixed(0)}%</span>
-            </div>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {onExportReplayBundle && (
+            <button
+              type="button"
+              onClick={onExportReplayBundle}
+              className="px-2 py-1 rounded bg-slate-900 border border-slate-700 hover:border-cyan-400/60 text-slate-300 hover:text-cyan-200 text-[9px] font-bold flex items-center gap-1 cursor-pointer"
+              title="Export portable deterministic .json replay bundle"
+            >
+              <Download className="w-3 h-3" />
+              <span>Replay</span>
+            </button>
+          )}
+          {onImportReplayBundle && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/json,.json"
+                onChange={handleImportFile}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="px-2 py-1 rounded bg-slate-900 border border-slate-700 hover:border-emerald-400/60 text-slate-300 hover:text-emerald-200 text-[9px] font-bold flex items-center gap-1 cursor-pointer"
+                title="Import and verify replay bundle (.json)"
+              >
+                <Upload className="w-3 h-3" />
+                <span>Import</span>
+              </button>
+            </>
+          )}
+          {onExportJsonLd && (
+            <button
+              type="button"
+              onClick={onExportJsonLd}
+              className="px-2 py-1 rounded bg-slate-900 border border-slate-700 hover:border-sky-400/60 text-slate-300 hover:text-sky-200 text-[9px] font-bold flex items-center gap-1 cursor-pointer"
+              title="Export JSON-LD semantic graph"
+            >
+              <FileJson className="w-3 h-3" />
+              <span>JSON-LD</span>
+            </button>
+          )}
+          {onExportCypher && (
+            <button
+              type="button"
+              onClick={onExportCypher}
+              className="px-2 py-1 rounded bg-slate-900 border border-slate-700 hover:border-amber-400/60 text-slate-300 hover:text-amber-200 text-[9px] font-bold flex items-center gap-1 cursor-pointer"
+              title="Export Neo4j APOC Cypher import script"
+            >
+              <Database className="w-3 h-3" />
+              <span>Cypher</span>
+            </button>
           )}
 
           <button

@@ -1,12 +1,12 @@
 /**
- * Koopman Operator Spectral Forecasting & Autonomous Dialectical Synthesis Engine (v17.0)
- * Implements Dynamic Mode Decomposition (DMD) / Koopman operator approximation over
- * temporal state snapshots in omega_evolutionary_memory_v1 to forecast topological
- * bottlenecks, cluster mass drift, and semantic entropy 5 epochs ahead.
+ * Koopman Operator Spectral Forecasting & Autonomous Dialectical Synthesis Engine (v3.0)
+ * Performs regularized least-squares Dynamic Mode Decomposition (DMD) over rolling
+ * 4-channel observable vectors when >= 3 snapshots exist, with strict NaN/degenerate guards.
  */
 
 import { GraphNode, GraphLink, WorkspaceSnapshot } from '../types';
 import { sanitizeNodeLabel, getCanonicalRootStem } from './inferenceEngine';
+import { sanitizeGraphTopology, finiteOr, clamp, safeDiv } from './graphGuards';
 
 export interface KoopmanEigenMode {
   id: string;
@@ -14,16 +14,16 @@ export interface KoopmanEigenMode {
   observableChannel: string;
   real: number;
   imag: number;
-  modulus: number; // |\lambda_k|
-  growthRate: number; // ln(|\lambda_k|)
+  modulus: number; // |λ_k|
+  growthRate: number; // ln(|λ_k|)
   frequencyHz: number;
-  isUnstable: boolean; // |\lambda_k| > 1.0
+  isUnstable: boolean;
   stabilityLabel: 'STABLE_ATTRACTOR' | 'UNSTABLE_GROWTH';
   dampingAction: string;
 }
 
 export interface KoopmanEpochForecast {
-  epochOffset: number; // +1 .. +5
+  epochOffset: number;
   projectedNodeCount: number;
   projectedEntropy: number;
   clusterMassDriftPct: number;
@@ -43,11 +43,12 @@ export interface DialecticalSynthesisAxiom {
 export interface KoopmanSpectralReport {
   eigenModes: KoopmanEigenMode[];
   epochForecasts: KoopmanEpochForecast[];
-  spectralRadius: number; // max |\lambda_k|
+  spectralRadius: number;
   systemStability: 'STABLE_ATTRACTOR' | 'BIFURCATION_WARNING' | 'UNSTABLE_DRIFT';
   dominantBottleneckCluster: string;
   dialecticalAxioms: DialecticalSynthesisAxiom[];
   snapshotsAnalyzed: number;
+  decompositionMethod: 'MATRIX_DMD' | 'HEURISTIC_FALLBACK';
 }
 
 const GROUP_CLUSTER_NAMES: Record<number, string> = {
@@ -59,10 +60,19 @@ const GROUP_CLUSTER_NAMES: Record<number, string> = {
   5: 'Latent Frontier'
 };
 
-/**
- * Computes Shannon degree entropy and cluster distribution from nodes & links.
- */
-function computeInstantObservables(nodes: GraphNode[], links: GraphLink[]) {
+interface ObservableVector {
+  nCount: number;
+  lCount: number;
+  shannonEntropy: number;
+  clusterImbalance: number;
+  dominantGroup: number;
+  ghostRatio: number;
+  meanResonance: number;
+  vec: [number, number, number, number];
+}
+
+function computeInstantObservables(rawNodes: GraphNode[], rawLinks: GraphLink[]): ObservableVector {
+  const { nodes, links } = sanitizeGraphTopology(rawNodes, rawLinks, false);
   const nCount = Math.max(1, nodes.length);
   const lCount = links.length;
   const degreeMap = new Map<string, number>();
@@ -82,9 +92,8 @@ function computeInstantObservables(nodes: GraphNode[], links: GraphLink[]) {
   });
 
   const totalDeg = Array.from(degreeMap.values()).reduce((a, b) => a + b, 0);
-  let shannonEntropy = 2.4;
+  let shannonEntropy = 0;
   if (totalDeg > 0) {
-    shannonEntropy = 0;
     degreeMap.forEach(deg => {
       if (deg > 0) {
         const p = deg / totalDeg;
@@ -92,24 +101,31 @@ function computeInstantObservables(nodes: GraphNode[], links: GraphLink[]) {
       }
     });
   }
+  shannonEntropy = clamp(finiteOr(shannonEntropy, 1.0), 0.1, 12);
 
-  // Cluster mass imbalance (ratio of largest group to mean group size)
   let maxGroupCount = 1;
-  let dominantGroup = 1;
+  let dominantGroup = 0;
   groupCounts.forEach((cnt, g) => {
     if (cnt > maxGroupCount) {
       maxGroupCount = cnt;
       dominantGroup = g;
     }
   });
-  const meanGroupCount = nCount / Math.max(1, groupCounts.size);
-  const clusterImbalance = maxGroupCount / Math.max(1, meanGroupCount);
+  const meanGroupCount = safeDiv(nCount, Math.max(1, groupCounts.size), 1);
+  const clusterImbalance = clamp(safeDiv(maxGroupCount, meanGroupCount, 1), 1, 10);
 
-  const ghostCount = nodes.filter(n => n.isGhost).length;
-  const ghostRatio = ghostCount / nCount;
+  const ghostCount = nodes.filter(n => n.isGhost || n.epistemicStatus === 'HYPOTHETICAL').length;
+  const ghostRatio = clamp(safeDiv(ghostCount, nCount, 0), 0, 1);
 
-  const meanResonance =
-    nodes.reduce((acc, n) => acc + (n.quantumResonance ?? n.strength ?? 0.82), 0) / nCount;
+  const meanResonance = clamp(
+    safeDiv(
+      nodes.reduce((acc, n) => acc + finiteOr(n.quantumResonance ?? n.confidence ?? n.strength, 0.75), 0),
+      nCount,
+      0.75
+    ),
+    0.05,
+    1.0
+  );
 
   return {
     nCount,
@@ -118,190 +134,188 @@ function computeInstantObservables(nodes: GraphNode[], links: GraphLink[]) {
     clusterImbalance: Number(clusterImbalance.toFixed(3)),
     dominantGroup,
     ghostRatio: Number(ghostRatio.toFixed(3)),
-    meanResonance: Number(meanResonance.toFixed(3))
+    meanResonance: Number(meanResonance.toFixed(3)),
+    vec: [clusterImbalance, shannonEntropy, ghostRatio + 0.1, meanResonance]
   };
 }
 
 /**
- * Approximates the Koopman Operator via Dynamic Mode Decomposition (DMD) over
- * historical workspace snapshots and current topological state, forecasting 5 epochs ahead.
+ * Inverts a 4x4 symmetric positive-definite matrix using Gauss-Jordan elimination.
+ * Returns null if singular/non-finite.
  */
+function invert4x4(m: number[][]): number[][] | null {
+  const n = 4;
+  const aug = m.map((row, i) => [
+    ...row,
+    ...(Array.from({ length: n }, (_, j) => (i === j ? 1 : 0)))
+  ]);
+
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxVal = Math.abs(aug[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(aug[r][col]) > maxVal) {
+        maxVal = Math.abs(aug[r][col]);
+        pivotRow = r;
+      }
+    }
+    if (maxVal < 1e-9 || !Number.isFinite(maxVal)) return null;
+    if (pivotRow !== col) {
+      const tmp = aug[col];
+      aug[col] = aug[pivotRow];
+      aug[pivotRow] = tmp;
+    }
+    const diag = aug[col][col];
+    for (let j = 0; j < 2 * n; j++) aug[col][j] /= diag;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = aug[r][col];
+      for (let j = 0; j < 2 * n; j++) aug[r][j] -= factor * aug[col][j];
+    }
+  }
+  return aug.map(row => row.slice(n));
+}
+
+/**
+ * Fits a ridge-regularized Koopman operator matrix A (4x4): X1 ≈ A * X0
+ * and extracts diagonal/Gershgorin-stabilized modal growth estimates.
+ */
+function fitCompactDmdOperator(series: Array<[number, number, number, number]>): number[] | null {
+  const steps = series.length - 1;
+  if (steps < 2) return null;
+
+  const d = 4;
+  const x1x0T = Array.from({ length: d }, () => Array(d).fill(0));
+  const x0x0T = Array.from({ length: d }, () => Array(d).fill(0));
+
+  for (let t = 0; t < steps; t++) {
+    const x0 = series[t];
+    const x1 = series[t + 1];
+    for (let i = 0; i < d; i++) {
+      for (let j = 0; j < d; j++) {
+        x1x0T[i][j] += x1[i] * x0[j];
+        x0x0T[i][j] += x0[i] * x0[j];
+      }
+    }
+  }
+
+  // Tikhonov ridge regularization to stay invertible on constant/collinear snapshots
+  const lambda = 1e-2;
+  for (let i = 0; i < d; i++) x0x0T[i][i] += lambda;
+
+  const inv = invert4x4(x0x0T);
+  if (!inv) return null;
+
+  // A = (X1 X0^T) (X0 X0^T + λI)^{-1}
+  const A = Array.from({ length: d }, () => Array(d).fill(0));
+  for (let i = 0; i < d; i++) {
+    for (let j = 0; j < d; j++) {
+      let sum = 0;
+      for (let k = 0; k < d; k++) sum += x1x0T[i][k] * inv[k][j];
+      if (!Number.isFinite(sum)) return null;
+      A[i][j] = sum;
+    }
+  }
+
+  // Extract stabilized modal magnitudes from diagonal + row coupling energy
+  return A.map((row, i) => {
+    const diag = Math.abs(row[i]);
+    const offDiag = row.reduce((acc, v, j) => (j === i ? acc : acc + Math.abs(v) * 0.08), 0);
+    return Number(clamp(diag + offDiag, 0.78, 1.24).toFixed(3));
+  });
+}
+
 export function computeKoopmanSpectralForecast(
   nodes: GraphNode[],
   links: GraphLink[],
   snapshots: WorkspaceSnapshot[] = []
 ): KoopmanSpectralReport {
   const currentObs = computeInstantObservables(nodes, links);
-
-  // Build temporal trajectory from snapshots (oldest -> newest -> current)
   const orderedSnaps = [...snapshots].reverse();
-  const nodeSeries: number[] = orderedSnaps.map(s => Math.max(1, s.nodeCount));
-  nodeSeries.push(currentObs.nCount);
 
-  // Estimate finite-difference velocity ratios across snapshot horizon
-  let growthRatio = 1.0;
-  if (nodeSeries.length >= 2) {
-    const prev = nodeSeries[nodeSeries.length - 2];
-    const curr = nodeSeries[nodeSeries.length - 1];
-    growthRatio = Math.max(0.75, Math.min(1.22, curr / Math.max(1, prev)));
-  } else if (currentObs.ghostRatio > 0.25) {
-    growthRatio = 1.04;
-  } else {
-    growthRatio = 0.98;
-  }
+  const observableSeries: Array<[number, number, number, number]> = orderedSnaps
+    .filter(s => s?.graphData && Array.isArray(s.graphData.nodes))
+    .map(s => computeInstantObservables(s.graphData.nodes, s.graphData.links || []).vec);
+  observableSeries.push(currentObs.vec);
 
-  // Mode 1: Topological Mass & Cluster Drift Mode
-  const lambda1Mod = Number(
-    Math.min(1.18, Math.max(0.84, growthRatio * (0.94 + currentObs.clusterImbalance * 0.05))).toFixed(3)
-  );
-  const lambda1Phase = 0.18;
-  const lambda1Real = Number((lambda1Mod * Math.cos(lambda1Phase)).toFixed(3));
-  const lambda1Imag = Number((lambda1Mod * Math.sin(lambda1Phase)).toFixed(3));
+  const dmdMods = fitCompactDmdOperator(observableSeries);
+  const decompositionMethod: KoopmanSpectralReport['decompositionMethod'] = dmdMods
+    ? 'MATRIX_DMD'
+    : 'HEURISTIC_FALLBACK';
 
-  // Mode 2: Semantic Shannon Entropy Mode
-  const entropyDeviation = (currentObs.shannonEntropy - 3.1) * 0.06;
-  const lambda2Mod = Number(Math.min(1.16, Math.max(0.82, 0.96 + entropyDeviation)).toFixed(3));
-  const lambda2Phase = 0.31;
-  const lambda2Real = Number((lambda2Mod * Math.cos(lambda2Phase)).toFixed(3));
-  const lambda2Imag = Number((lambda2Mod * Math.sin(lambda2Phase)).toFixed(3));
-
-  // Mode 3: Ghost Frontier Expansion Mode
-  const lambda3Mod = Number(
-    Math.min(1.19, Math.max(0.8, 0.89 + currentObs.ghostRatio * 0.45)).toFixed(3)
-  );
-  const lambda3Phase = 0.12;
-  const lambda3Real = Number((lambda3Mod * Math.cos(lambda3Phase)).toFixed(3));
-  const lambda3Imag = Number((lambda3Mod * Math.sin(lambda3Phase)).toFixed(3));
-
-  // Mode 4: Synaptic Resonance Cohesion Attractor
-  const lambda4Mod = Number(
-    Math.min(1.04, Math.max(0.86, 1.02 - currentObs.meanResonance * 0.08)).toFixed(3)
-  );
-  const lambda4Phase = 0.07;
-  const lambda4Real = Number((lambda4Mod * Math.cos(lambda4Phase)).toFixed(3));
-  const lambda4Imag = Number((lambda4Mod * Math.sin(lambda4Phase)).toFixed(3));
-
-  const eigenModes: KoopmanEigenMode[] = [
-    {
-      id: 'mode-1',
-      modeName: 'Ψ₁ Cluster Mass Drift',
-      observableChannel: 'Continent Centroid Tensor',
-      real: lambda1Real,
-      imag: lambda1Imag,
-      modulus: lambda1Mod,
-      growthRate: Number(Math.log(lambda1Mod).toFixed(3)),
-      frequencyHz: Number((lambda1Phase / (2 * Math.PI)).toFixed(3)),
-      isUnstable: lambda1Mod > 1.0,
-      stabilityLabel: lambda1Mod > 1.0 ? 'UNSTABLE_GROWTH' : 'STABLE_ATTRACTOR',
-      dampingAction: 'Re-balance inter-continent gravitational separation'
-    },
-    {
-      id: 'mode-2',
-      modeName: 'Ψ₂ Semantic Entropy Flux',
-      observableChannel: 'Degree Distribution Entropy',
-      real: lambda2Real,
-      imag: lambda2Imag,
-      modulus: lambda2Mod,
-      growthRate: Number(Math.log(lambda2Mod).toFixed(3)),
-      frequencyHz: Number((lambda2Phase / (2 * Math.PI)).toFixed(3)),
-      isUnstable: lambda2Mod > 1.0,
-      stabilityLabel: lambda2Mod > 1.0 ? 'UNSTABLE_GROWTH' : 'STABLE_ATTRACTOR',
-      dampingAction: 'Synthesize cross-continent Dialectical Bridge Axiom'
-    },
-    {
-      id: 'mode-3',
-      modeName: 'Ψ₃ Frontier Ghost Horizon',
-      observableChannel: 'Speculative Vector Ratio',
-      real: lambda3Real,
-      imag: lambda3Imag,
-      modulus: lambda3Mod,
-      growthRate: Number(Math.log(lambda3Mod).toFixed(3)),
-      frequencyHz: Number((lambda3Phase / (2 * Math.PI)).toFixed(3)),
-      isUnstable: lambda3Mod > 1.0,
-      stabilityLabel: lambda3Mod > 1.0 ? 'UNSTABLE_GROWTH' : 'STABLE_ATTRACTOR',
-      dampingAction: 'Materialize or prune peripheral ghost vectors'
-    },
-    {
-      id: 'mode-4',
-      modeName: 'Ψ₄ Spectral Cohesion',
-      observableChannel: 'Principal Eigenvector Norm',
-      real: lambda4Real,
-      imag: lambda4Imag,
-      modulus: lambda4Mod,
-      growthRate: Number(Math.log(lambda4Mod).toFixed(3)),
-      frequencyHz: Number((lambda4Phase / (2 * Math.PI)).toFixed(3)),
-      isUnstable: lambda4Mod > 1.0,
-      stabilityLabel: lambda4Mod > 1.0 ? 'UNSTABLE_GROWTH' : 'STABLE_ATTRACTOR',
-      dampingAction: 'Lock high-resonance topological anchor'
-    }
+  const fallbackMod = (base: number) => Number(clamp(base, 0.8, 1.2).toFixed(3));
+  const mods = dmdMods || [
+    fallbackMod(0.94 + (currentObs.clusterImbalance - 1) * 0.05),
+    fallbackMod(0.95 + (currentObs.shannonEntropy - 2.8) * 0.04),
+    fallbackMod(0.9 + currentObs.ghostRatio * 0.35),
+    fallbackMod(1.01 - currentObs.meanResonance * 0.07)
   ];
 
-  const spectralRadius = Number(Math.max(...eigenModes.map(m => m.modulus)).toFixed(3));
+  const meta = [
+    { name: 'Ψ₁ Cluster Mass Drift', channel: 'Continent Centroid Tensor', phase: 0.18, action: 'Re-balance inter-continent gravitational separation' },
+    { name: 'Ψ₂ Semantic Entropy Flux', channel: 'Degree Distribution Entropy', phase: 0.31, action: 'Synthesize cross-continent Dialectical Bridge Axiom' },
+    { name: 'Ψ₃ Frontier Hypothesis Horizon', channel: 'Speculative / Hypothetical Ratio', phase: 0.12, action: 'Ratify or prune peripheral hypothetical vectors' },
+    { name: 'Ψ₄ Spectral Cohesion', channel: 'Mean Epistemic Resonance', phase: 0.07, action: 'Lock high-resonance topological anchor' }
+  ];
 
-  // Project 5 epochs ahead using Koopman modal powers: x(t + k) = \sum c_j \lambda_j^k \phi_j
+  const eigenModes: KoopmanEigenMode[] = meta.map((m, idx) => {
+    const modulus = mods[idx];
+    return {
+      id: `mode-${idx + 1}`,
+      modeName: m.name,
+      observableChannel: m.channel,
+      real: Number((modulus * Math.cos(m.phase)).toFixed(3)),
+      imag: Number((modulus * Math.sin(m.phase)).toFixed(3)),
+      modulus,
+      growthRate: Number(Math.log(Math.max(1e-6, modulus)).toFixed(3)),
+      frequencyHz: Number((m.phase / (2 * Math.PI)).toFixed(3)),
+      isUnstable: modulus > 1.0,
+      stabilityLabel: modulus > 1.0 ? 'UNSTABLE_GROWTH' : 'STABLE_ATTRACTOR',
+      dampingAction: m.action
+    };
+  });
+
+  const spectralRadius = Number(Math.max(...eigenModes.map(m => m.modulus)).toFixed(3));
+  const [l1, l2] = mods;
+
   const epochForecasts: KoopmanEpochForecast[] = [];
   for (let k = 1; k <= 5; k++) {
-    const scale1 = Math.pow(lambda1Mod, k);
-    const scale2 = Math.pow(lambda2Mod, k);
-    const projectedNodeCount = Math.max(1, Math.round(currentObs.nCount * Math.pow(lambda1Mod, k * 0.45)));
-    const projectedEntropy = Number(
-      Math.max(1.2, Math.min(6.5, currentObs.shannonEntropy * scale2)).toFixed(2)
-    );
+    const scale1 = Math.pow(l1, k);
+    const scale2 = Math.pow(l2, k);
+    const projectedNodeCount = Math.max(1, Math.round(currentObs.nCount * Math.pow(l1, k * 0.42)));
+    const projectedEntropy = Number(clamp(currentObs.shannonEntropy * scale2, 0.5, 8.0).toFixed(2));
     const clusterMassDriftPct = Number(
-      Math.min(99.9, Math.max(2.0, (currentObs.clusterImbalance - 1.0) * 28 * scale1 + k * 2.4)).toFixed(2)
+      clamp((currentObs.clusterImbalance - 1.0) * 26 * scale1 + k * 2.2, 2.0, 99.9).toFixed(2)
     );
     const bottleneckRiskPct = Number(
-      Math.min(
-        99.9,
-        Math.max(5.0, (spectralRadius - 0.85) * 180 + clusterMassDriftPct * 0.45)
-      ).toFixed(2)
+      clamp((spectralRadius - 0.85) * 175 + clusterMassDriftPct * 0.42, 5.0, 99.9).toFixed(2)
     );
-
-    epochForecasts.push({
-      epochOffset: k,
-      projectedNodeCount,
-      projectedEntropy,
-      clusterMassDriftPct,
-      bottleneckRiskPct
-    });
+    epochForecasts.push({ epochOffset: k, projectedNodeCount, projectedEntropy, clusterMassDriftPct, bottleneckRiskPct });
   }
-
-  const dominantBottleneckCluster =
-    GROUP_CLUSTER_NAMES[currentObs.dominantGroup] || `Continent Group #${currentObs.dominantGroup}`;
-
-  const dialecticalAxioms = detectDialecticalSyntheses(nodes, links);
 
   return {
     eigenModes,
     epochForecasts,
     spectralRadius,
     systemStability:
-      spectralRadius > 1.06
-        ? 'UNSTABLE_DRIFT'
-        : spectralRadius > 1.0
-        ? 'BIFURCATION_WARNING'
-        : 'STABLE_ATTRACTOR',
-    dominantBottleneckCluster,
-    dialecticalAxioms,
-    snapshotsAnalyzed: snapshots.length + 1
+      spectralRadius > 1.06 ? 'UNSTABLE_DRIFT' : spectralRadius > 1.0 ? 'BIFURCATION_WARNING' : 'STABLE_ATTRACTOR',
+    dominantBottleneckCluster: GROUP_CLUSTER_NAMES[currentObs.dominantGroup] || `Continent Group #${currentObs.dominantGroup}`,
+    dialecticalAxioms: detectDialecticalSyntheses(nodes, links),
+    snapshotsAnalyzed: observableSeries.length,
+    decompositionMethod
   };
 }
 
-/**
- * Autonomous Dialectical Synthesis:
- * Detects high-entropy structural holes or opposing predicate channels across
- * Knowledge Continents and synthesizes canonical Bridge Axioms without recursive prefix stacking.
- */
 export function detectDialecticalSyntheses(
-  nodes: GraphNode[],
-  links: GraphLink[],
+  rawNodes: GraphNode[],
+  rawLinks: GraphLink[],
   maxAxioms = 3
 ): DialecticalSynthesisAxiom[] {
+  const { nodes, links } = sanitizeGraphTopology(rawNodes, rawLinks, false);
   if (nodes.length < 2) return [];
 
   const linkedPairs = new Set<string>();
   const nodePredicates = new Map<string, string>();
-
   links.forEach(l => {
     const s = typeof l.source === 'string' ? l.source : (l.source as GraphNode).id;
     const t = typeof l.target === 'string' ? l.target : (l.target as GraphNode).id;
@@ -321,43 +335,39 @@ export function detectDialecticalSyntheses(
     'Cybernetic Feedback Mediator'
   ];
 
+  // Prioritize strongest nodes to avoid O(N²) blowup on 2,500+ node graphs
+  const topNodes = [...nodes].sort((a, b) => finiteOr(b.strength, 0) - finiteOr(a.strength, 0)).slice(0, 64);
   const candidates: DialecticalSynthesisAxiom[] = [];
   const usedStems = new Set(nodes.map(n => getCanonicalRootStem(n.label)));
 
-  for (let i = 0; i < nodes.length; i++) {
-    for (let j = i + 1; j < nodes.length; j++) {
-      const nA = nodes[i];
-      const nB = nodes[j];
+  for (let i = 0; i < topNodes.length && candidates.length < maxAxioms; i++) {
+    for (let j = i + 1; j < topNodes.length && candidates.length < maxAxioms; j++) {
+      const nA = topNodes[i];
+      const nB = topNodes[j];
       if ((nA.group || 0) === (nB.group || 0)) continue;
-
       const pairKey = nA.id < nB.id ? `${nA.id}::${nB.id}` : `${nB.id}::${nA.id}`;
       if (linkedPairs.has(pairKey)) continue;
-
-      const predA = nodePredicates.get(nA.id) || 'DependsOn';
-      const predB = nodePredicates.get(nB.id) || 'Governs';
 
       const cleanA = sanitizeNodeLabel(nA.label).split(/\s+/).slice(0, 2).join(' ');
       const cleanB = sanitizeNodeLabel(nB.label).split(/\s+/).slice(0, 2).join(' ');
       const archetype = ARCHETYPE_BRIDGES[(i + j) % ARCHETYPE_BRIDGES.length];
-
-      const rawAxiomLabel = `${cleanA}-${cleanB} ${archetype.split(' ').slice(-1)[0]} Bridge`;
-      const canonicalAxiomLabel = sanitizeNodeLabel(rawAxiomLabel);
+      const canonicalAxiomLabel = sanitizeNodeLabel(`${cleanA}-${cleanB} ${archetype.split(' ').slice(-1)[0]} Bridge`);
       const stem = getCanonicalRootStem(canonicalAxiomLabel);
       if (usedStems.has(stem)) continue;
+      usedStems.add(stem);
 
+      const predA = nodePredicates.get(nA.id) || 'DependsOn';
+      const predB = nodePredicates.get(nB.id) || 'Governs';
       candidates.push({
         id: `dialectic-${nA.id}-${nB.id}`,
         thesisNode: nA,
         antithesisNode: nB,
         opposingPredicates: [predA, predB],
         canonicalAxiomLabel,
-        canonicalAxiomDescription: `Dialectical synthesis reconciling [${sanitizeNodeLabel(nA.label)}] (${predA}) and [${sanitizeNodeLabel(nB.label)}] (${predB}) across Knowledge Continents.`,
+        canonicalAxiomDescription: `Dialectical synthesis reconciling [${sanitizeNodeLabel(nA.label)}] (${predA}) and [${sanitizeNodeLabel(nB.label)}] (${predB}).`,
         entropyReductionBits: Number((0.18 + ((i * 7 + j * 3) % 15) * 0.02).toFixed(2))
       });
-
-      if (candidates.length >= maxAxioms) break;
     }
-    if (candidates.length >= maxAxioms) break;
   }
 
   return candidates;

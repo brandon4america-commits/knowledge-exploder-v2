@@ -1,5 +1,11 @@
 import React from 'react';
 import { GraphNode, GraphLink, TopologicalDivergenceDiff } from '../types';
+import {
+  DIFF_LINK_DASH,
+  EPICENTER_RETICLE,
+  NODE_DIFF_LABELS,
+  HYPOTHETICAL_STYLE
+} from '../services/rendererParityTokens';
 
 interface DivergenceDiffOverlayProps {
   diff: TopologicalDivergenceDiff | null;
@@ -43,21 +49,7 @@ export const DivergenceDiffOverlay: React.FC<DivergenceDiffOverlayProps> = ({
       style={{ width: '100%', height: '100%' }}
     >
       <defs>
-        <filter id="diff-glow-emerald" x="-50%" y="-50%" width="200%" height="200%">
-          <feGaussianBlur in="SourceGraphic" stdDeviation="4" result="blur" />
-          <feMerge>
-            <feMergeNode in="blur" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-        <filter id="diff-glow-rose" x="-50%" y="-50%" width="200%" height="200%">
-          <feGaussianBlur in="SourceGraphic" stdDeviation="4" result="blur" />
-          <feMerge>
-            <feMergeNode in="blur" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-        <filter id="diff-glow-violet" x="-50%" y="-50%" width="200%" height="200%">
+        <filter id="diff-glow-unified" x="-50%" y="-50%" width="200%" height="200%">
           <feGaussianBlur in="SourceGraphic" stdDeviation="4" result="blur" />
           <feMerge>
             <feMergeNode in="blur" />
@@ -67,14 +59,14 @@ export const DivergenceDiffOverlay: React.FC<DivergenceDiffOverlayProps> = ({
       </defs>
 
       <g transform={`translate(${transformX}, ${transformY}) scale(${transformK})`}>
-        {/* Divergent Link Synapse Heat Trails */}
+        {/* Divergent Link Synapse Heat Trails (directed + predicate-aware parity) */}
         {links.map((link, idx) => {
-          const sId = typeof link.source === 'string' ? link.source : (link.source as any)?.id;
-          const tId = typeof link.target === 'string' ? link.target : (link.target as any)?.id;
+          const sId = typeof link.source === 'string' ? link.source : (link.source as GraphNode)?.id;
+          const tId = typeof link.target === 'string' ? link.target : (link.target as GraphNode)?.id;
           if (!sId || !tId) return null;
 
-          const lKey = sId < tId ? `${sId}__${tId}` : `${tId}__${sId}`;
-          const divItem = diff.linkDivergenceMap.get(lKey);
+          const dKey = `${sId}-->${tId}`;
+          const divItem = diff.linkDivergenceMap.get(dKey);
           if (!divItem || divItem.status === 'UNCHANGED') return null;
 
           const sNode = nodeMap.get(sId);
@@ -86,162 +78,137 @@ export const DivergenceDiffOverlay: React.FC<DivergenceDiffOverlayProps> = ({
           const tx = tNode.x!;
           const ty = tNode.y!;
 
-          const isAdded = divItem.status === 'ADDED_SYNAPSE';
-          const isRemoved = divItem.status === 'REMOVED_SYNAPSE';
-          const isDrift = divItem.status === 'CONDUCTIVITY_DRIFT';
+          const dash = DIFF_LINK_DASH[divItem.status].join(',');
+          const showInRole =
+            (role === 'FORK' &&
+              (divItem.status === 'ADDED_SYNAPSE' ||
+                divItem.status === 'REVERSED_SYNAPSE' ||
+                divItem.status === 'PREDICATE_MUTATED' ||
+                divItem.status === 'CONDUCTIVITY_DRIFT')) ||
+            (role === 'CANONICAL' &&
+              (divItem.status === 'REMOVED_SYNAPSE' ||
+                divItem.status === 'CLAMPED_SEVERED' ||
+                divItem.status === 'CONDUCTIVITY_DRIFT'));
 
-          if (isAdded && role === 'FORK') {
-            return (
-              <g key={`diff-link-${lKey}-${idx}`}>
-                <line
-                  x1={sx}
-                  y1={sy}
-                  x2={tx}
-                  y2={ty}
-                  stroke="#34d399"
-                  strokeWidth={5}
-                  strokeOpacity={0.4}
-                  filter="url(#diff-glow-emerald)"
-                />
-                <line
-                  x1={sx}
-                  y1={sy}
-                  x2={tx}
-                  y2={ty}
-                  stroke="#10b981"
-                  strokeWidth={2.5}
-                  strokeDasharray="6,4"
-                  strokeOpacity={0.9}
-                />
-              </g>
-            );
-          }
+          if (!showInRole) return null;
 
-          if (isRemoved && role === 'CANONICAL') {
-            return (
-              <g key={`diff-link-${lKey}-${idx}`}>
-                <line
-                  x1={sx}
-                  y1={sy}
-                  x2={tx}
-                  y2={ty}
-                  stroke="#f43f5e"
-                  strokeWidth={5}
-                  strokeOpacity={0.4}
-                  filter="url(#diff-glow-rose)"
-                />
-                <line
-                  x1={sx}
-                  y1={sy}
-                  x2={tx}
-                  y2={ty}
-                  stroke="#fb7185"
-                  strokeWidth={2}
-                  strokeDasharray="4,4"
-                  strokeOpacity={0.85}
-                />
-              </g>
-            );
-          }
-
-          if (isDrift) {
-            return (
+          return (
+            <g key={`diff-link-${dKey}-${idx}`}>
               <line
-                key={`diff-link-${lKey}-${idx}`}
                 x1={sx}
                 y1={sy}
                 x2={tx}
                 y2={ty}
                 stroke={divItem.color}
-                strokeWidth={3}
-                strokeDasharray="8,4"
-                strokeOpacity={0.7}
+                strokeWidth={5}
+                strokeOpacity={0.35}
+                filter="url(#diff-glow-unified)"
               />
-            );
-          }
-
-          return null;
+              <line
+                x1={sx}
+                y1={sy}
+                x2={tx}
+                y2={ty}
+                stroke={divItem.color}
+                strokeWidth={2.4}
+                strokeDasharray={dash || undefined}
+                strokeOpacity={0.92}
+              />
+            </g>
+          );
         })}
 
-        {/* Divergent Node Halos, Heatmap Rings & Epicenter Reticles */}
+        {/* Divergent Node Halos, HYPOTHETICAL Dashed Rings & Epicenter Reticles */}
         {nodes.map(node => {
           if (typeof node.x !== 'number' || typeof node.y !== 'number') return null;
           const divItem = diff.nodeDivergenceMap.get(node.id);
-          if (!divItem || divItem.status === 'UNCHANGED') return null;
+          const isHypothetical = node.epistemicStatus === 'HYPOTHETICAL' || Boolean(divItem?.isHypothetical);
+
+          if (!divItem || (divItem.status === 'UNCHANGED' && !isHypothetical)) return null;
 
           const isEpicenter = diff.epicenterNodeId === node.id;
-          const isAdded = divItem.status === 'ADDED_IN_FORK';
           const isRemoved = divItem.status === 'REMOVED_IN_FORK';
-          const isMutated = divItem.status === 'MUTATED';
-
-          // Viewport role matching:
-          // In FORK: highlight added and mutated nodes
-          // In CANONICAL: highlight removed and mutated nodes
           const shouldHighlight =
-            (role === 'FORK' && (isAdded || isMutated)) ||
-            (role === 'CANONICAL' && (isRemoved || isMutated));
+            isHypothetical ||
+            isEpicenter ||
+            (role === 'FORK' && !isRemoved) ||
+            (role === 'CANONICAL' &&
+              (isRemoved ||
+                divItem.status === 'MUTATED' ||
+                divItem.status === 'CLAMPED_INTERVENTION' ||
+                divItem.status === 'CONFIDENCE_DRIFT'));
 
           if (!shouldHighlight) return null;
 
           const baseRadius = node.radius || 24;
-          const heatRadius = baseRadius + divItem.heatScore * 28;
+          const heatRadius = baseRadius + divItem.heatScore * 24;
+          const ringColor = isHypothetical ? HYPOTHETICAL_STYLE.stroke : divItem.color;
+          const badgeLabel = isHypothetical
+            ? HYPOTHETICAL_STYLE.badgeLabel
+            : NODE_DIFF_LABELS[divItem.status] || 'MUTATED';
+          const rPad = EPICENTER_RETICLE.pad;
+          const arm = EPICENTER_RETICLE.armLength;
 
           return (
             <g key={`diff-node-${node.id}`} transform={`translate(${node.x}, ${node.y})`}>
-              {/* Outer Heatmap Aura */}
+              {/* Outer Chromatic Aura */}
               <circle
-                r={heatRadius + 14}
-                fill={divItem.color}
-                opacity={0.16 * divItem.heatScore}
-                filter="url(#diff-glow-emerald)"
+                r={heatRadius + 12}
+                fill={ringColor}
+                opacity={0.16 * Math.max(0.5, divItem.heatScore)}
+                filter="url(#diff-glow-unified)"
               />
 
-              {/* Pulsing Chromatic Ring */}
+              {/* Chromatic Ring (dashed for HYPOTHETICAL & additions/clamps) */}
               <circle
                 r={heatRadius}
-                fill="none"
-                stroke={divItem.color}
+                fill={isHypothetical ? HYPOTHETICAL_STYLE.fillRgba : 'none'}
+                stroke={ringColor}
                 strokeWidth={isEpicenter ? 2.5 : 1.8}
-                strokeDasharray={isAdded ? '6,3' : '4,4'}
-                opacity={0.85}
+                strokeDasharray={
+                  isHypothetical
+                    ? HYPOTHETICAL_STYLE.dash.join(',')
+                    : divItem.status === 'ADDED_IN_FORK' || divItem.status === 'CLAMPED_INTERVENTION'
+                    ? '6,3'
+                    : '4,4'
+                }
+                opacity={0.9}
               />
 
-              {/* Epicenter Target Bracket & Badge */}
+              {/* Epicenter Corner-Bracket Crosshair Reticle */}
               {isEpicenter && (
                 <g>
-                  {/* Corner bracket reticle */}
                   {[
-                    [-heatRadius - 10, -heatRadius - 10, 10, 0, 0, 10],
-                    [heatRadius + 10, -heatRadius - 10, -10, 0, 0, 10],
-                    [-heatRadius - 10, heatRadius + 10, 10, 0, 0, -10],
-                    [heatRadius + 10, heatRadius + 10, -10, 0, 0, -10]
-                  ].map(([bx, by, dx, , , dy], i) => (
+                    [-heatRadius - rPad, -heatRadius - rPad, arm, arm],
+                    [heatRadius + rPad, -heatRadius - rPad, -arm, arm],
+                    [-heatRadius - rPad, heatRadius + rPad, arm, -arm],
+                    [heatRadius + rPad, heatRadius + rPad, -arm, -arm]
+                  ].map(([bx, by, dx, dy], i) => (
                     <path
                       key={i}
                       d={`M ${bx + dx} ${by} L ${bx} ${by} L ${bx} ${by + dy}`}
-                      stroke={divItem.color}
-                      strokeWidth={2.2}
+                      stroke={ringColor}
+                      strokeWidth={EPICENTER_RETICLE.strokeWidth}
                       fill="none"
                     />
                   ))}
 
-                  {/* Epicenter HUD Badge */}
-                  <g transform={`translate(0, ${-heatRadius - 18})`}>
+                  <g transform={`translate(0, ${-heatRadius + EPICENTER_RETICLE.badgeOffsetY})`}>
                     <rect
-                      x={-72}
+                      x={-EPICENTER_RETICLE.badgeWidth / 2}
                       y={-12}
-                      width={144}
-                      height={18}
+                      width={EPICENTER_RETICLE.badgeWidth}
+                      height={EPICENTER_RETICLE.badgeHeight}
                       rx={4}
                       fill="#020617"
-                      stroke={divItem.color}
+                      stroke={ringColor}
                       strokeWidth={1.2}
                       opacity={0.95}
                     />
                     <text
                       textAnchor="middle"
                       y={1}
-                      fill={divItem.color}
+                      fill={ringColor}
                       fontSize="8px"
                       fontFamily="monospace"
                       fontWeight="800"
@@ -252,29 +219,29 @@ export const DivergenceDiffOverlay: React.FC<DivergenceDiffOverlayProps> = ({
                 </g>
               )}
 
-              {/* Status Label Pill */}
-              {!isEpicenter && (
+              {/* Status Pill */}
+              {!isEpicenter && badgeLabel && (
                 <g transform={`translate(0, ${heatRadius + 14})`}>
                   <rect
-                    x={-45}
+                    x={-48}
                     y={-8}
-                    width={90}
+                    width={96}
                     height={14}
                     rx={3}
                     fill="#020617"
-                    stroke={divItem.color}
+                    stroke={ringColor}
                     strokeWidth={1}
-                    opacity={0.9}
+                    opacity={0.92}
                   />
                   <text
                     textAnchor="middle"
                     y={2}
-                    fill={divItem.color}
+                    fill={isHypothetical ? HYPOTHETICAL_STYLE.textFill : ringColor}
                     fontSize="7.5px"
                     fontFamily="monospace"
                     fontWeight="700"
                   >
-                    {isAdded ? '+ FORK BRANCH' : isRemoved ? '− SEVERED' : 'MUTATED'}
+                    {badgeLabel}
                   </text>
                 </g>
               )}

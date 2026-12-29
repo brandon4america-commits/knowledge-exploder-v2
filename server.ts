@@ -232,6 +232,116 @@ async function startServer() {
     return res.json({ fallback: true });
   });
 
+  app.post('/api/gemini/debate-round', async (req, res) => {
+    const { topic, round, nodes = [], links = [], previousSummary = '' } = req.body || {};
+    const safeNodes = Array.isArray(nodes) ? nodes.slice(0, 24) : [];
+    const safeLinks = Array.isArray(links) ? links.slice(0, 48) : [];
+    const validIds = safeNodes.map((n: any) => n?.id).filter(Boolean);
+
+    const debateSchema = {
+      type: Type.OBJECT,
+      properties: {
+        roundSummary: { type: Type.STRING },
+        claims: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              personaName: { type: Type.STRING },
+              personaRole: { type: Type.STRING },
+              stance: { type: Type.STRING },
+              claimText: { type: Type.STRING },
+              epistemicStatus: { type: Type.STRING },
+              confidence: { type: Type.NUMBER },
+              confidenceDelta: { type: Type.NUMBER },
+              citedNodeIds: { type: Type.ARRAY, items: { type: Type.STRING } }
+            },
+            required: ['personaName', 'personaRole', 'stance', 'claimText', 'confidence', 'citedNodeIds']
+          }
+        }
+      },
+      required: ['roundSummary', 'claims']
+    };
+
+    const text = await generateWithModelCascade({
+      contents: `Conduct bounded multi-agent debate round #${round || 1} on topic "${topic || 'Ontology'}".
+Previous round summary: ${previousSummary || 'None (opening round)'}.
+Active subgraph node IDs (ONLY cite IDs from this exact list): ${validIds.join(', ')}.
+Nodes: ${JSON.stringify(safeNodes.map((n: any) => ({ id: n.id, label: n.label })))}.
+Links: ${JSON.stringify(safeLinks)}.
+Return exactly 3 claims from roles RESEARCHER, BUILDER, and SKEPTIC.
+Allowed stances: PROPOSE, CHALLENGE, EVIDENCE, SYNTHESIZE.
+Allowed epistemicStatus: OBSERVED, INFERRED, HYPOTHETICAL, CONTESTED.`,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: debateSchema
+      }
+    });
+
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && Array.isArray(parsed.claims)) {
+          return res.json(parsed);
+        }
+      } catch {
+        // Fall through to graceful fallback signal
+      }
+    }
+    return res.json({ fallback: true });
+  });
+
+  app.post('/api/gemini/counterfactual-hypotheses', async (req, res) => {
+    const { topic, interventions = [], nodes = [] } = req.body || {};
+    const safeNodes = Array.isArray(nodes) ? nodes.slice(0, 20) : [];
+    const validIds = safeNodes.map((n: any) => n?.id).filter(Boolean);
+
+    const hypSchema = {
+      type: Type.OBJECT,
+      properties: {
+        hypotheses: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              label: { type: Type.STRING },
+              description: { type: Type.STRING },
+              anchorNodeId: { type: Type.STRING },
+              relationship: { type: Type.STRING },
+              confidence: { type: Type.NUMBER }
+            },
+            required: ['label', 'description', 'anchorNodeId', 'confidence']
+          }
+        }
+      },
+      required: ['hypotheses']
+    };
+
+    const text = await generateWithModelCascade({
+      contents: `Propose 2 concise second-order counterfactual hypothesis nodes for topic "${topic || 'System'}".
+Interventions applied: ${JSON.stringify(interventions)}.
+Valid anchorNodeId list: ${validIds.join(', ')}.
+Each hypothesis will be tagged HYPOTHETICAL until human ratification.`,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: hypSchema
+      }
+    });
+
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && Array.isArray(parsed.hypotheses)) {
+          return res.json(parsed);
+        }
+      } catch {
+        // Fall through
+      }
+    }
+    return res.json({ fallback: true });
+  });
+
   const vite = await createViteServer({
     server: { middlewareMode: true },
     appType: 'spa',

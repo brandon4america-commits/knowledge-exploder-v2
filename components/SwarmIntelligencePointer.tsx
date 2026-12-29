@@ -1436,7 +1436,7 @@ export const SwarmIntelligencePointer: React.FC<SwarmProps> = ({
           <div>
             <div className="font-bold text-cyan-300 flex items-center gap-1.5">
               <span>{activeOpBanner.label}</span>
-              <span className="text-[8px] px-1 py-0.2 rounded bg-cyan-500/20 text-amber-300">
+              <span className="text-[8px] px-1 py-0.5 rounded bg-cyan-500/20 text-amber-300">
                 {activeOpBanner.phase}
               </span>
             </div>
@@ -1450,13 +1450,13 @@ export const SwarmIntelligencePointer: React.FC<SwarmProps> = ({
       {/* Sovereign Swarm Intelligence Telemetry & Command Deck */}
       <aside 
         aria-label="Sovereign Swarm Intelligence Terminal"
-        className="fixed bottom-14 right-8 z-30 select-none"
+        className="fixed bottom-[54px] right-4 z-[36] select-none max-w-[calc(100vw-2rem)]"
       >
         <motion.div 
           layout
           initial={{ opacity: 0, y: 30 }}
           animate={{ opacity: 1, y: 0 }}
-          className="bg-[#07090e]/95 backdrop-blur-2xl border border-cyan-500/60 rounded-xl shadow-[0_12px_45px_rgba(0,0,0,0.85)] p-4 w-96 text-slate-100 transition-all duration-300"
+          className="bg-[#07090e]/95 backdrop-blur-2xl border border-cyan-500/60 rounded-xl shadow-[0_12px_45px_rgba(0,0,0,0.85)] p-4 w-[min(370px,calc(100vw-2rem))] max-h-[54vh] overflow-y-auto custom-scrollbar text-slate-100 transition-all duration-300"
         >
           {/* Deck Header */}
           <div className="flex items-center justify-between pb-3 border-b border-slate-800">
